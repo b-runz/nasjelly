@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-armv5:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add armv5te-unknown-linux-musleabi
+
+      - name: Build (static musl, lld linker)
+        run: cargo build --release --target armv5te-unknown-linux-musleabi
+
+      - name: Verify static ARM binary
+        run: |
+          file target/armv5te-unknown-linux-musleabi/release/nasjelly
+          cp target/armv5te-unknown-linux-musleabi/release/nasjelly nasjelly-armv5-static
+
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            nasjelly-armv5-static
