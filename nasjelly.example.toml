@@ -15,6 +15,17 @@ ffprobe = "ffprobe"
 # Defaults to the system temp dir; on the QNAP use a disk share, /tmp is tiny RAM.
 # transcode_dir = "/share/Downloads/.nasjelly-tmp"
 
+# USB hardware-transcode appliance (a postmarketOS phone acting as a V4L2
+# transcoder over libusb). Off by default; see
+# docs/plan-libusb-android-transcoding.md §11 for the full plan. When enable is
+# false nothing in the playback path touches USB, so behaviour is unchanged.
+# [usb_device]
+# enable = false
+# vid = 0x1234          # gadget VID (§11/D1 default)
+# pid = 0x0001          # gadget PID
+# max_sessions = 1      # concurrent appliance sessions (enforcement lands in H3)
+# fallback_local = true # fall back to local transcode / direct play when absent
+
 # Each folder shows up as a tile on the Roku home screen
 [[folders]]
 name = "Downloads"

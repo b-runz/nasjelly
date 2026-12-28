@@ -19,6 +19,57 @@ fn default_ffmpeg() -> String {
 fn default_ffprobe() -> String {
     "ffprobe".into()
 }
+fn default_usb_enable() -> bool {
+    false
+}
+fn default_usb_vid() -> u16 {
+    crate::usb_dev::DEFAULT_VID
+}
+fn default_usb_pid() -> u16 {
+    crate::usb_dev::DEFAULT_PID
+}
+fn default_usb_max_sessions() -> usize {
+    1
+}
+fn default_usb_fallback_local() -> bool {
+    true
+}
+
+/// `[usb_device]`: the USB hardware-transcode appliance (spec §5 / step H3).
+/// Disabled by default — with `enable = false` nothing in the request path even
+/// looks at the USB stack, so existing behaviour is unchanged.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UsbDevice {
+    /// Master switch. When false the appliance is never offered as a backend.
+    #[serde(default = "default_usb_enable")]
+    pub enable: bool,
+    /// Gadget VID (§11/D1 default 0x1234; final values fixed at D1 bring-up).
+    #[serde(default = "default_usb_vid")]
+    pub vid: u16,
+    /// Gadget PID (§11/D1 default 0x0001).
+    #[serde(default = "default_usb_pid")]
+    pub pid: u16,
+    /// Cap on concurrent appliance sessions. TODO(H3): enforce in the session manager
+    /// (§4.3 multi-session multiplexing lands later).
+    #[serde(default = "default_usb_max_sessions")]
+    pub max_sessions: usize,
+    /// Fall back to local transcode / direct play when the appliance is absent or
+    /// disappears mid-stream. TODO(H4): implement the failover itself.
+    #[serde(default = "default_usb_fallback_local")]
+    pub fallback_local: bool,
+}
+
+impl Default for UsbDevice {
+    fn default() -> Self {
+        UsbDevice {
+            enable: default_usb_enable(),
+            vid: default_usb_vid(),
+            pid: default_usb_pid(),
+            max_sessions: default_usb_max_sessions(),
+            fallback_local: default_usb_fallback_local(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -37,6 +88,9 @@ pub struct Config {
     /// on the NAS point it at a disk share, /tmp there is small RAM.
     #[serde(default)]
     pub transcode_dir: Option<PathBuf>,
+    /// USB hardware-transcode appliance settings (step H3). Absent section = disabled.
+    #[serde(default)]
+    pub usb_device: UsbDevice,
     pub folders: Vec<Folder>,
 }
 
@@ -73,5 +127,55 @@ mod tests {
         assert_eq!(cfg.server_name, "NasJelly");
         assert_eq!(cfg.folders[0].path, PathBuf::from("/share/Downloads"));
         assert_eq!(cfg.transcode_dir, None);
+        // no [usb_device] section: the appliance stays off with spec defaults
+        assert!(!cfg.usb_device.enable);
+        assert_eq!(cfg.usb_device.vid, 0x1234);
+        assert_eq!(cfg.usb_device.pid, 0x0001);
+        assert_eq!(cfg.usb_device.max_sessions, 1);
+        assert!(cfg.usb_device.fallback_local);
+    }
+
+    #[test]
+    fn parses_full_usb_device_section() {
+        let cfg: Config = toml::from_str(
+            r#"
+            username = "me"
+            [[folders]]
+            name = "Downloads"
+            path = "/share/Downloads"
+            [usb_device]
+            enable = true
+            vid = 0xAAAA
+            pid = 0xBBBB
+            max_sessions = 2
+            fallback_local = false
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.usb_device.enable);
+        assert_eq!(cfg.usb_device.vid, 0xAAAA);
+        assert_eq!(cfg.usb_device.pid, 0xBBBB);
+        assert_eq!(cfg.usb_device.max_sessions, 2);
+        assert!(!cfg.usb_device.fallback_local);
+    }
+
+    #[test]
+    fn partial_usb_device_section_fills_the_rest() {
+        let cfg: Config = toml::from_str(
+            r#"
+            username = "me"
+            [[folders]]
+            name = "D"
+            path = "/d"
+            [usb_device]
+            enable = true
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.usb_device.enable);
+        assert_eq!(cfg.usb_device.vid, 0x1234);
+        assert_eq!(cfg.usb_device.pid, 0x0001);
+        assert_eq!(cfg.usb_device.max_sessions, 1);
+        assert!(cfg.usb_device.fallback_local);
     }
 }

@@ -7,6 +7,43 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 use tokio::process::Command;
 
+use crate::config::UsbDevice;
+
+/// Transcode-backend candidate surfaced by [`usb_backend_candidate`] (step H3 prep).
+/// The playback pipeline currently never re-encodes video (§ playback.rs); once H3
+/// lands, `UsbAppliance` becomes a third option alongside direct play and local
+/// remux, feeding the same HLS/fMP4 machinery (§5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendCandidate {
+    /// Status quo: no USB appliance in play (disabled, absent, or not checked).
+    LocalOnly,
+    /// A USB appliance is enabled *and* attached; it may serve as transcode backend.
+    UsbAppliance { vid: u16, pid: u16 },
+}
+
+/// Decision hook: surface the USB appliance as a transcode backend candidate **only
+/// when `[usb_device] enable = true` AND the device is physically present**. With the
+/// section disabled (the default) this returns [`BackendCandidate::LocalOnly`]
+/// without ever touching libusb, so existing behaviour is unchanged.
+///
+/// `present` is injected so tests stay hardware-free; production callers pass
+/// [`crate::usb_dev::appliance_present`]. TODO(H3): replace the synchronous presence
+/// check with a cached/async view driven by the hotplug monitor, and wire the
+/// result into `playback::decide` + the session manager (max_sessions enforcement).
+pub fn usb_backend_candidate(
+    usb: &UsbDevice,
+    present: impl FnOnce(u16, u16) -> bool,
+) -> BackendCandidate {
+    if !usb.enable {
+        return BackendCandidate::LocalOnly;
+    }
+    if present(usb.vid, usb.pid) {
+        BackendCandidate::UsbAppliance { vid: usb.vid, pid: usb.pid }
+    } else {
+        BackendCandidate::LocalOnly
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamKind {
     Video,
@@ -163,6 +200,30 @@ impl Prober {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::UsbDevice;
+
+    #[test]
+    fn usb_hook_stays_local_when_disabled_and_never_probes() {
+        let usb = UsbDevice::default(); // enable = false
+        let c = usb_backend_candidate(&usb, |_vid, _pid| {
+            panic!("presence must not be probed while the appliance is disabled")
+        });
+        assert_eq!(c, BackendCandidate::LocalOnly);
+    }
+
+    #[test]
+    fn usb_hook_surfaces_appliance_only_when_enabled_and_present() {
+        let mut usb = UsbDevice::default();
+        usb.enable = true;
+        usb.vid = 0xABCD;
+        usb.pid = 0x1234;
+        assert_eq!(
+            usb_backend_candidate(&usb, |v, p| { assert_eq!((v, p), (0xABCD, 0x1234)); true }),
+            BackendCandidate::UsbAppliance { vid: 0xABCD, pid: 0x1234 }
+        );
+        // enabled but absent → unchanged local-only behaviour
+        assert_eq!(usb_backend_candidate(&usb, |_v, _p| false), BackendCandidate::LocalOnly);
+    }
 
     #[test]
     fn parses_streams_and_skips_cover_art() {
