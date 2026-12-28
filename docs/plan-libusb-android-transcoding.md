@@ -373,3 +373,55 @@ outside `device/`; add to `configs/channels.cfg` visibility as needed):
   `docs/evidence/H7/`).
 - Kernel repo: untouched unless G1 forces a config/dts change (then a small PR on
   `redfin` branch + `_commit` bump + checksum regen per the pixel5 README).
+
+### 11.7 Field test: real movie ("Contact") from the NAS
+
+End-to-end acceptance run once H3 lands: play a real feature film from the NAS
+through the appliance on the Pixel 5. This is the practical form of gate G4.
+
+**Prerequisites (as of 2026-12-22):**
+
+- Pixel 5 (serial `0A211FDD4001BN`, the H5/H6 test unit) is **attached in fastboot**.
+  The appliance test needs it **booted into pmOS** instead: `fastboot boot`/flash the
+  latest `postmarket-pixel5` image, or let it boot its pmOS slot, then re-attach over
+  data USB (not the fastboot port path) to the nasjelly host.
+- NAS reachable: `ssh nas` (10.0.0.49, user `admin`) — *was unreachable
+  ("no route to host") at spec time; verify with `ssh nas 'echo ok'` before starting.*
+- Movie present: locate it first —
+  `ssh nas 'ls -la /share/Downloads/ | grep -i contact'` (record the exact path and
+  container/codec in the evidence log).
+
+**Steps:**
+
+1. **Probe the source** (via nasjelly's probe or ffprobe on the NAS path, e.g.
+   `ssh nas ffprobe '/share/Downloads/<contact file>'`, or through the nasjelly
+   library): note codec (expect HEVC or H.264, possibly 1080p+), audio, duration.
+   Record in evidence.
+2. **Confirm device in pmOS**: `adb`-free check — SSH to the phone over its usb0
+   RNDIS address (`ssh mainline@172.16.42.x`), `v4l2-ctl --list-devices` shows both
+   Venus nodes, `nasjelly-tcd` running, gadget `g-tc` bound (`ls
+   /sys/kernel/config/usb_gadget`).
+3. **Direct appliance test (bypass UI)**: from the host, run the nasjelly test hook
+   (`cargo run --features … -- usb-transcode-test /share/Downloads/<contact file>`
+   or equivalent debug subcommand added in H3) pointing at the NAS path through the
+   nasjelly library/HTTP endpoint. Verify:
+   - playback session starts, frames flow within the G4 startup budget (< 5 s),
+   - `nasjelly-tcd` logs show venus dec+enc active (no SW fallback),
+   - a client (browser/VLC) plays the repackaged stream without stalls for ≥ 5 min
+     mid-film (seek test: jump ±10 min, must recover).
+4. **Failover check (G5)**: `kill -9` the daemon on the phone mid-playback → client
+   must not hard-crash; host logs the degraded-device event and falls back
+   (local transcode or direct play per config).
+5. **Record evidence** → `postmarket-pixel5/docs/evidence/H8/`: source ffprobe
+   output, negotiated USB speed (`lsusb -t`), venus IRQ counters before/after
+   (`cat /sys/kernel/debug/...` or dmesg), client playback log, wall-clock timings.
+
+**Notes:**
+
+- If the NAS mount/path differs at test time, the only change is the source path in
+  step 1/3 — the spec intentionally has no hardcoded filename.
+- Keep the film local to the NAS: the phone never stores it; the host streams it
+  through the appliance, matching the production topology.
+- Battery/thermal: run plugged in; a full 2h+ film at 1080p transcode is a sustained
+  load — note surface temp and any throttling in the evidence (feeds the M3
+  thermal-aware scheduling work).
