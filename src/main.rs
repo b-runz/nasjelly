@@ -7,9 +7,11 @@ mod mkv;
 mod playback;
 mod probe;
 mod stream;
-// Wired into the `usb-transcode-test` debug command; the playback-pipeline call
-// sites (presence caching via the hotplug monitor, H4 failover) land in H3/H4, so
-// some items intentionally have no in-binary caller yet.
+// Wired into the `usb-transcode-test` debug command and (from H3b) the playback
+// pipeline behind `[usb_device] enable`; some items intentionally have no
+// in-binary caller until their step lands, hence the allow.
+#[allow(dead_code)]
+mod usb_ctrl;
 #[allow(dead_code)]
 mod usb_dev;
 mod vtt;
@@ -194,7 +196,13 @@ async fn run_usb_transcode_test(cfg_path: &Path, source: &Path) {
             std::process::exit(1);
         }
         let t0 = std::time::Instant::now();
-        let app = match crate::usb_dev::connect(usb.vid, usb.pid, TransferParams::default()).await {
+        let app = match crate::usb_dev::connect_targets(
+            &usb.targets(),
+            usb.require_vendor_class,
+            TransferParams::default(),
+        )
+        .await
+        {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("cannot reach the appliance: {e}");

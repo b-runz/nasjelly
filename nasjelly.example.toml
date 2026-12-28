@@ -21,10 +21,13 @@ ffprobe = "ffprobe"
 # false nothing in the playback path touches USB, so behaviour is unchanged.
 # [usb_device]
 # enable = false
-# vid = 0x1234          # gadget VID (§11/D1 default)
-# pid = 0x0001          # gadget PID
-# max_sessions = 1      # concurrent appliance sessions (enforcement lands in H3)
-# fallback_local = true # fall back to local transcode / direct play when absent
+# vid = 0x1234          # primary gadget target (§11/D1 default)
+# pid = 0x0001
+# candidates = []       # extra "VID:PID" targets tried in order (hex or decimal);
+#                       # the composite keeps device-default IDs until D1 pins them
+# require_vendor_class = true # only accept devices exposing a 0xFF (vendor) interface
+# max_sessions = 1      # concurrent appliance sessions (capped by the daemon's caps too)
+# fallback_local = true # fall back to local transcode / direct play when absent or lost
 
 # Each folder shows up as a tile on the Roku home screen
 [[folders]]

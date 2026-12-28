@@ -21,13 +21,28 @@
 //! Everything device-touching sits behind the [`WritePipe`]/[`ReadPipe`] traits plus
 //! a factory closure, so the framing/thread-bridge/session logic is unit-tested
 //! against an in-process loopback fake with **no hardware present** (see `mod tests`).
-//! When the appliance is absent, [`connect`] returns [`TransportError::DeviceNotFound`]
-//! instead of panicking; with the `usb` feature disabled the backend reports "not
-//! present" (the static musl QNAP release builds without libusb).
+//! When the appliance is absent, [`connect_targets`] returns
+//! [`TransportError::DeviceNotFound`] instead of panicking; with the `usb` feature
+//! disabled the backend reports "not present" (the static musl QNAP release builds
+//! without libusb).
+//!
+//! Step H3a additions on top of the H1 skeleton:
+//! - control-plane commands `open`/`close`/`caps`/`ping` and the capability cache
+//!   ([`crate::usb_ctrl`]); CTRL_RESP and EVENT travel on separate routing lanes,
+//! - profile clamping + session-count enforcement at [`Appliance::open_source`],
+//! - the SEEK send-path ([`Session::seek`]) for daemons advertising `features.seek`,
+//!   with the reopen-based strategy (used while `seek = false`) living in
+//!   `usb_backend`,
+//! - ZLP-stall hardening: read timeouts and empty reads are *keep-polling* signals,
+//!   never fatal; only a sustained silence past `TransferParams::stall_deadline`
+//!   trips the watchdog, and bulk-OUT timeouts retry before declaring the link lost,
+//! - multi-target discovery: a configurable VID/PID *list* with optional vendor
+//!   interface-class (0xFF) matching, first config match wins and the rest are
+//!   logged (the composite gadget keeps device-default IDs until D1 pins them).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -35,6 +50,8 @@ use nasjelly_tc_proto::flow::{CreditLedger, StatPayload};
 use nasjelly_tc_proto::frame::{FrameType, MAX_PAYLOAD};
 use nasjelly_tc_proto::{Encoder, FrameDecoder};
 use serde::{Deserialize, Serialize};
+
+use crate::usb_ctrl::{CapsReport, CtrlAck, SessionEvent};
 
 /// Default gadget VID from spec §11/D1 (final values fixed at D1 bring-up; config
 /// `[usb_device] vid/pid` overrides — wired in step H3).
@@ -47,19 +64,31 @@ pub const DEFAULT_PID: u16 = 0x0001;
 pub const URB_BATCH_MAX: usize = 256 * 1024;
 /// Reader buffer: comfortably above one maximum-size frame (HEADER_LEN + MAX_PAYLOAD).
 const READ_BUF: usize = 128 * 1024;
+/// Bulk-OUT attempts per batch before the link is declared lost. A timeout means
+/// the endpoint stalled; retrying covers transient glitches, while a real
+/// disconnect surfaces as an I/O error on the first attempt anyway. Caveat: after
+/// a partial delivery the retried batch can duplicate DATA_IN bytes — acceptable
+/// because a stalled OUT with credited-free ring already implies a compromised
+/// stream, and H4 failover replaces the session regardless.
+const WRITE_MAX_ATTEMPTS: u32 = 3;
 
-/// Tunables. Defaults are conservative starting points; H3/H4 may refine (e.g.
-/// failover instead of hard timeouts).
+/// Tunables. Defaults are conservative starting points refined in H3/H4.
 #[derive(Debug, Clone)]
 pub struct TransferParams {
-    /// Max wait for the CTRL_RESP answering `open_source`.
+    /// Max wait for the CTRL_RESP answering `open_source` (also caps/ping waits).
     pub open_timeout: Duration,
     /// Poll interval while waiting for credit advertised by STAT frames.
     pub credit_poll: Duration,
-    /// Max wait for credit before giving up (skeleton: hard error; H4: failover).
+    /// Max wait for credit before giving up. H4 maps this onto the fallback policy
+    /// (`fallback_local`) rather than a hard process-level error.
     pub credit_deadline: Duration,
     /// Per-read polling slice for the reader thread (also the shutdown granularity).
     pub read_poll: Duration,
+    /// Reader watchdog: after the first bytes arrived, this much total silence
+    /// (no successful read at all) declares the appliance lost. Far above the
+    /// daemon's ~15 ms STAT tick, so a live daemon can never trip it; ZLP-style
+    /// short reads and timeouts below the deadline are keep-polling, not fatal.
+    pub stall_deadline: Duration,
 }
 
 impl Default for TransferParams {
@@ -69,8 +98,53 @@ impl Default for TransferParams {
             credit_poll: Duration::from_millis(5),
             credit_deadline: Duration::from_secs(10),
             read_poll: Duration::from_millis(100),
+            stall_deadline: Duration::from_secs(30),
         }
     }
+}
+
+/// One VID:PID discovery target (config `[usb_device] vid/pid` plus `candidates`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub vid: u16,
+    pub pid: u16,
+}
+
+impl Target {
+    /// Canonical `0xVVVV:0xPPPP` rendering for logs.
+    pub fn spec(&self) -> String {
+        format!("{:#06x}:{:#06x}", self.vid, self.pid)
+    }
+}
+
+/// Parse one `"VID:PID"` candidate: hex with optional `0x` prefix, or decimal.
+/// Returns `None` (caller logs and skips) on anything malformed.
+pub fn parse_target(spec: &str) -> Option<Target> {
+    let (v, p) = spec.split_once(':')?;
+    let parse = |s: &str| {
+        let s = s.trim();
+        if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u16::from_str_radix(h, 16).ok()
+        } else {
+            s.parse::<u16>().ok()
+        }
+    };
+    Some(Target { vid: parse(v)?, pid: parse(p)? })
+}
+
+/// Ordered discovery list: the primary `vid`/`pid` first, then every parseable
+/// candidate, de-duplicated. Malformed candidate strings are logged and skipped —
+/// a typo in the config must not break discovery of the real appliance.
+pub fn target_list(primary: Target, candidates: &[String]) -> Vec<Target> {
+    let mut list = vec![primary];
+    for c in candidates {
+        match parse_target(c) {
+            Some(t) if !list.contains(&t) => list.push(t),
+            Some(_) => {} // duplicate: already listed
+            None => eprintln!("warning: ignoring malformed [usb_device] candidate {c:?} (want \"VID:PID\")"),
+        }
+    }
+    list
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,53 +208,82 @@ pub struct CodecProfile {
     pub audio_channels: Option<u32>,
 }
 
-/// Minimal tolerant view of a CTRL_RESP (skeleton; H3 grows the real schema).
-#[derive(Debug, Deserialize)]
-struct Ack {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    error: Option<String>,
-}
-
+/// `open` request payload. The provisional shape is kept frozen (H3a decision:
+/// additive-only changes); the daemon tolerates unknown fields but none missing.
+/// Serialised as the CTRL_REQ payload; see [`crate::usb_ctrl`] for the full
+/// command table (`close`/`caps`/`ping` are built inline where they are sent).
 #[derive(Serialize)]
-struct OpenReq<'a> {
+pub struct OpenReq<'a> {
     cmd: &'static str,
     path: &'a str,
     profile: &'a CodecProfile,
+}
+
+impl<'a> OpenReq<'a> {
+    pub fn new(path: &'a str, profile: &'a CodecProfile) -> OpenReq<'a> {
+        OpenReq { cmd: "open", path, profile }
+    }
 }
 
 /// What the reader thread forwards to the pump task after defensive decoding.
 enum InEvent {
     /// DATA_OUT payload (zero-copy: the payload is already a `Bytes`).
     Data(Bytes),
-    /// CTRL_RESP / EVENT payload routed to the current session.
-    Ctrl(Vec<u8>),
+    /// CTRL_RESP payload routed to every waiting control lane.
+    Resp(Vec<u8>),
+    /// EVENT payload: caps ingestion happens in the pump, then routing.
+    Event(Vec<u8>),
     /// Device signalled end of output; the data stream will close.
     Eod,
     /// Endpoint/handle failure: sessions are dead until reconnect (H4).
     Lost,
 }
 
-/// Routed to the session's control receiver.
+/// Routed to the session's control receiver. Split lanes (H3a): CTRL_RESPs answer
+/// requests; EVENTs carry capabilities/session-state pushes.
+#[derive(Debug)]
 enum SinkMsg {
     Resp(Vec<u8>),
-    #[allow(dead_code)] // TODO(H3): split CTRL_RESP from EVENT once the schema grows
     Event(Vec<u8>),
 }
 
-/// Sinks of the (v1: single) active session. §4.3 may multiplex several; the skeleton
-/// keeps one set of sinks — TODO(H3): per-session routing when max_sessions > 1.
+/// Sinks of the (v1: single) active session. §4.3 may multiplex several; the v1
+/// appliance keeps one data sink plus a list of control subscribers (the active
+/// session plus transient waiters such as `refresh_caps`/`ping`).
 #[derive(Debug)]
 struct Sinks {
     data: Option<tokio::sync::mpsc::UnboundedSender<Bytes>>,
-    ctrl: Option<tokio::sync::mpsc::UnboundedSender<SinkMsg>>,
+    ctrl: Vec<tokio::sync::mpsc::UnboundedSender<SinkMsg>>,
 }
 
 #[derive(Debug)]
 struct Shared {
     shutdown: AtomicBool,
     lost: AtomicBool,
+}
+
+/// Snapshot of everything the upper layers need to know about device trust
+/// state (step H4 surfaces this in logs, `/system/info/public` and the test CLI).
+#[derive(Debug, Clone, Default)]
+pub struct DeviceStatus {
+    /// False once the link has been reported lost (reader/writer teardown).
+    pub connected: bool,
+    /// Cached capability report, if fetched or pushed at least once.
+    pub caps: Option<Arc<CapsReport>>,
+    /// Set when a caps fetch failed or a defence tripped; cleared on recovery.
+    pub degraded: Option<String>,
+}
+
+impl DeviceStatus {
+    /// One-line rendering for logs/status surfaces.
+    pub fn summary(&self) -> String {
+        match (&self.caps, &self.degraded) {
+            (Some(c), None) => format!("healthy, {}", c.summary()),
+            (Some(c), Some(r)) => format!("DEGRADED ({r}), last known {}", c.summary()),
+            (None, Some(r)) => format!("DEGRADED ({r}), no capability report"),
+            (None, None) => "no capability report yet".to_string(),
+        }
+    }
 }
 
 /// Write half of the gadget pipe (bulk OUT). Implemented by libusb endpoints in
@@ -208,6 +311,16 @@ pub struct Appliance {
     sinks: Arc<Mutex<Sinks>>,
     shared: Arc<Shared>,
     params: TransferParams,
+    /// Cached capability report (`caps@0.1`), fetched via CTRL or ingested from
+    /// the startup EVENT. `None` until a fetch/push succeeds (degraded marking
+    /// then applies, see [`Appliance::refresh_caps`]).
+    caps: Arc<Mutex<Option<Arc<CapsReport>>>>,
+    degraded: Arc<Mutex<Option<String>>>,
+    /// Active sessions vs the enforced ceiling (min of config and caps limits;
+    /// v1 daemons advertise 1). Opened sessions increment, Session drop/finish
+    /// decrement.
+    sessions: Arc<AtomicUsize>,
+    max_sessions: AtomicUsize,
 }
 
 impl Appliance {
@@ -240,7 +353,7 @@ impl Appliance {
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<InEvent>();
         let credit = Arc::new(Mutex::new(CreditLedger::new()));
-        let sinks = Arc::new(Mutex::new(Sinks { data: None, ctrl: None }));
+        let sinks = Arc::new(Mutex::new(Sinks { data: None, ctrl: Vec::new() }));
 
         spawn_writer_thread(write, out_rx, Arc::clone(&shared), ev_tx.clone());
         spawn_reader_thread(
@@ -250,7 +363,15 @@ impl Appliance {
             ev_tx.clone(),
             Arc::clone(&credit),
         );
-        tokio::spawn(pump(ev_rx, Arc::clone(&sinks), Arc::clone(&shared)));
+        let caps = Arc::new(Mutex::new(None));
+        let degraded = Arc::new(Mutex::new(None));
+        tokio::spawn(pump(
+            ev_rx,
+            Arc::clone(&sinks),
+            Arc::clone(&shared),
+            Arc::clone(&caps),
+            Arc::clone(&degraded),
+        ));
 
         Appliance {
             out_tx,
@@ -259,12 +380,21 @@ impl Appliance {
             sinks,
             shared,
             params,
+            caps,
+            degraded,
+            sessions: Arc::new(AtomicUsize::new(0)),
+            // Conservative until the registry refines it with min(config, caps).
+            max_sessions: AtomicUsize::new(1),
         }
     }
 
-    /// Open a source on the appliance: sends the CTRL_REQ and waits for the CTRL_RESP.
-    /// TODO(H3): negotiate against the device capability report (§6.2) and grow the
-    /// control schema beyond the provisional open/close/caps shape.
+    /// Open a source on the appliance: clamps the profile against the cached
+    /// capability report (when present), enforces the session ceiling, sends the
+    /// CTRL_REQ `open` and waits for the verdict. Events arriving meanwhile do not
+    /// end the wait (they are routed to control subscribers and caps-ingested by
+    /// the pump). Errors: [`TransportError::Disconnected`] if the link is gone or
+    /// dies while waiting, [`TransportError::Timeout`] past `open_timeout`,
+    /// [`TransportError::Protocol`] when the device refuses (incl. `busy`).
     pub async fn open_source(
         &self,
         path: &str,
@@ -273,63 +403,172 @@ impl Appliance {
         if self.shared.lost.load(Ordering::Acquire) {
             return Err(TransportError::Disconnected);
         }
+        // Session-ceiling enforcement (§4.3 / caps limits.max_sessions): refuse
+        // locally rather than letting the daemon answer "busy".
+        if self.sessions.load(Ordering::Acquire) >= self.max_sessions.load(Ordering::Acquire) {
+            return Err(TransportError::Protocol(
+                "appliance busy: session ceiling reached (max_sessions)".into(),
+            ));
+        }
+        // H3a caps consumption: clamp what *we* request; never send more than the
+        // device advertised it can handle (refusals of the source itself happen
+        // earlier, in usb_ctrl::negotiate).
+        let mut profile = profile.clone();
+        if let Some(caps) = self.caps_snapshot() {
+            let mut notes = Vec::new();
+            caps.clamp(&mut profile, &mut notes);
+            for n in notes {
+                eprintln!("warning: usb appliance clamped profile: {n}");
+            }
+        }
+
         let (data_tx, data_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<SinkMsg>();
+        let mut ctrl_rx = self.add_ctrl_sink();
+        // Drain anything already queued on the fresh lane (stale RESPs from a
+        // predecessor session; v1 has no response correlation ids, so quiescing
+        // before sending is what keeps this open's ack unambiguous).
+        while ctrl_rx.try_recv().is_ok() {}
         {
             let mut s = lock(&self.sinks);
             s.data = Some(data_tx);
-            s.ctrl = Some(ctrl_tx);
         }
-        let req = serde_json::to_vec(&OpenReq { cmd: "open", path, profile })
+        let req = serde_json::to_vec(&OpenReq::new(path, &profile))
             .map_err(|e| TransportError::Protocol(format!("cannot serialise open request: {e}")))?;
-        let frame = {
-            let mut enc = lock(&self.enc);
-            enc
-                .push(FrameType::CtrlReq, &req)
-                .map_err(|e| TransportError::Protocol(format!("cannot encode CTRL_REQ: {e}")))?
-        };
-        self.out_tx.send(frame).map_err(|_| TransportError::Disconnected)?;
+        if let Err(e) = self.send_ctrl_req(&req) {
+            self.abort_open();
+            return Err(e);
+        }
 
         // Wait for the verdict; interleaved EVENTs don't end the wait.
         let deadline = tokio::time::Instant::now() + self.params.open_timeout;
         let ack = loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                self.clear_sinks();
+                self.abort_open();
                 return Err(TransportError::Timeout);
             }
             match tokio::time::timeout(left, ctrl_rx.recv()).await {
                 Ok(Some(SinkMsg::Resp(bytes))) => break bytes,
-                Ok(Some(SinkMsg::Event(_))) => continue, // TODO(H3): surface events
+                Ok(Some(SinkMsg::Event(_))) => continue, // pump already ingested caps/events
                 Ok(None) => {
-                    self.clear_sinks();
+                    self.abort_open();
                     return Err(TransportError::Disconnected);
                 }
                 Err(_) => {
-                    self.clear_sinks();
+                    self.abort_open();
                     return Err(TransportError::Timeout);
                 }
             }
         };
-        let ack: Ack = serde_json::from_slice(&ack)
-            .map_err(|e| TransportError::Protocol(format!("malformed CTRL_RESP: {e}")))?;
+        let ack: CtrlAck = serde_json::from_slice(&ack)
+            .map_err(|e| {
+                self.abort_open();
+                TransportError::Protocol(format!("malformed CTRL_RESP: {e}"))
+            })?;
         if !ack.ok {
-            self.clear_sinks();
+            self.abort_open();
             return Err(TransportError::Protocol(
                 ack.error.unwrap_or_else(|| "device refused open".into()),
             ));
         }
+        self.sessions.fetch_add(1, Ordering::AcqRel);
         Ok(Session {
             out_tx: self.out_tx.clone(),
             enc: Arc::clone(&self.enc),
             credit: Arc::clone(&self.credit),
             params: self.params.clone(),
             shared: Arc::clone(&self.shared),
+            sessions: Arc::clone(&self.sessions),
             data_rx: Some(data_rx),
-            _ctrl_rx: ctrl_rx,
+            ctrl_rx,
             pending: Vec::new(),
             finished: false,
         })
+    }
+
+    /// Pull the capability report with `{"cmd":"caps"}` and cache it (H3a rule 1).
+    /// On success the cache is replaced, any degraded marking is cleared and a
+    /// one-line summary is logged. On failure the device is marked DEGRADED (the
+    /// reason surfaces via [`Appliance::status`]) and the error is returned —
+    /// callers may still open sessions unclamped, with refusals caught by failover.
+    pub async fn refresh_caps(&self) -> Result<Arc<CapsReport>, TransportError> {
+        if self.shared.lost.load(Ordering::Acquire) {
+            return Err(TransportError::Disconnected);
+        }
+        let rx = self.add_ctrl_sink();
+        let req = serde_json::to_vec(&serde_json::json!({ "cmd": "caps" }))
+            .map_err(|e| TransportError::Protocol(format!("cannot serialise caps request: {e}")))?;
+        let waited = self.await_ctrl_resp(rx, &req).await;
+        match waited {
+            Ok(bytes) => {
+                let ack: CtrlAck = serde_json::from_slice(&bytes).unwrap_or_default();
+                if !ack.ok {
+                    let reason = format!(
+                        "caps request refused: {}",
+                        ack.error.unwrap_or_else(|| "no error given".into())
+                    );
+                    self.mark_degraded(reason.clone());
+                    return Err(TransportError::Protocol(reason));
+                }
+                match CapsReport::extract(&bytes) {
+                    Ok(report) => {
+                        let report = Arc::new(report);
+                        *lock(&self.caps) = Some(Arc::clone(&report));
+                        self.set_max_sessions_from_caps();
+                        *lock(&self.degraded) = None;
+                        eprintln!("usb appliance capabilities: {}", report.summary());
+                        Ok(report)
+                    }
+                    Err(e) => {
+                        let reason = format!("unreadable capability report: {e}");
+                        self.mark_degraded(reason.clone());
+                        Err(TransportError::Protocol(reason))
+                    }
+                }
+            }
+            Err(e) => {
+                let reason = format!("caps fetch failed: {e}");
+                self.mark_degraded(reason.clone());
+                Err(TransportError::Protocol(reason))
+            }
+        }
+    }
+
+    /// Liveness probe (`{"cmd":"ping"}`): used by the reconnect supervisor (H4)
+    /// and the test harness before/after sessions.
+    pub async fn ping(&self) -> Result<(), TransportError> {
+        if self.shared.lost.load(Ordering::Acquire) {
+            return Err(TransportError::Disconnected);
+        }
+        let rx = self.add_ctrl_sink();
+        let req = serde_json::to_vec(&serde_json::json!({ "cmd": "ping" })).unwrap();
+        self.await_ctrl_resp(rx, &req).await?;
+        Ok(())
+    }
+
+    /// Current trust-state snapshot for logs / status surfaces / the test CLI.
+    pub fn status(&self) -> DeviceStatus {
+        DeviceStatus {
+            connected: !self.shared.lost.load(Ordering::Acquire),
+            caps: self.caps_snapshot(),
+            degraded: lock(&self.degraded).clone(),
+        }
+    }
+
+    /// Mark the device degraded with `reason` (caps failures, defence trips,
+    /// watchdog fires). One log line per transition; cleared by a successful caps
+    /// refresh or event ingestion. Surfaced by [`Appliance::status`] and by H4.
+    pub fn mark_degraded(&self, reason: String) {
+        let mut d = lock(&self.degraded);
+        if d.as_ref() != Some(&reason) {
+            eprintln!("warning: usb appliance DEGRADED: {reason}");
+        }
+        *d = Some(reason);
+    }
+
+    /// Clear a degraded marking (recovery path).
+    pub fn clear_degraded(&self) {
+        *lock(&self.degraded) = None;
     }
 
     /// Snapshot of the credit ledger (free input bytes currently credited).
@@ -337,15 +576,82 @@ impl Appliance {
         lock(&self.credit).available()
     }
 
+    /// Credit-ledger counters `(stats applied, reserve attempts, reserves denied)`
+    /// — reported by the G4 test harness.
+    pub fn credit_counters(&self) -> (u64, u64, u64) {
+        lock(&self.credit).counters()
+    }
+
     /// True once the appliance link has been reported lost (H4 failover trigger).
     pub fn is_disconnected(&self) -> bool {
         self.shared.lost.load(Ordering::Acquire)
     }
 
-    fn clear_sinks(&self) {
+    /// Cached capability report, if any.
+    pub fn caps_snapshot(&self) -> Option<Arc<CapsReport>> {
+        lock(&self.caps).clone()
+    }
+
+    /// Set the enforced session ceiling (registry: min of config `max_sessions`
+    /// and `caps.limits.max_sessions`).
+    pub fn set_max_sessions(&self, n: usize) {
+        self.max_sessions.store(n.max(1), Ordering::Release);
+    }
+
+    fn set_max_sessions_from_caps(&self) {
+        if let Some(caps) = self.caps_snapshot() {
+            self.set_max_sessions(caps.limits.max_sessions);
+        }
+    }
+
+    /// Subscribe a transient control lane (returns its receiver). Every CTRL_RESP
+    /// and EVENT is delivered to all current subscribers; v1 control volume is tiny.
+    /// Lanes prune themselves once their receiver drops (see `pump`).
+    fn add_ctrl_sink(&self) -> tokio::sync::mpsc::UnboundedReceiver<SinkMsg> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SinkMsg>();
+        lock(&self.sinks).ctrl.push(tx);
+        rx
+    }
+
+    /// Encode + queue a CTRL_REQ payload on the host→device lane.
+    fn send_ctrl_req(&self, payload: &[u8]) -> Result<(), TransportError> {
+        let frame = {
+            let mut enc = lock(&self.enc);
+            enc.push(FrameType::CtrlReq, payload)
+                .map_err(|e| TransportError::Protocol(format!("cannot encode CTRL_REQ: {e}")))?
+        };
+        self.out_tx.send(frame).map_err(|_| TransportError::Disconnected)
+    }
+
+    /// Send a CTRL_REQ and collect exactly one CTRL_RESP (skipping EVENTs) within
+    /// `open_timeout`; transient lanes die with their receiver (pump prunes them).
+    async fn await_ctrl_resp(
+        &self,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<SinkMsg>,
+        req: &[u8],
+    ) -> Result<Vec<u8>, TransportError> {
+        while rx.try_recv().is_ok() {} // stale-RESP drain, see open_source
+        self.send_ctrl_req(req)?;
+        let deadline = tokio::time::Instant::now() + self.params.open_timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(TransportError::Timeout);
+            }
+            match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Some(SinkMsg::Resp(bytes))) => return Ok(bytes),
+                Ok(Some(SinkMsg::Event(_))) => continue,
+                Ok(None) => return Err(TransportError::Disconnected),
+                Err(_) => return Err(TransportError::Timeout),
+            }
+        }
+    }
+
+    /// Roll back a failed/partial `open_source`: close the data sink and detach
+    /// the session lane. (Transient caps/ping lanes are unaffected.)
+    fn abort_open(&self) {
         let mut s = lock(&self.sinks);
         s.data = None;
-        s.ctrl = None;
     }
 }
 
@@ -390,7 +696,10 @@ impl OutputStream {
 /// One open transcode job on the appliance. `write` feeds source bytes (chunked to
 /// ≤64 KiB DATA_IN frames, credit-gated so the device input queue can never be
 /// overrun — §4.2); `output_stream` yields the transcoded bytes; `finish` signals
-/// end of data.
+/// end of data; `close` tears the job down explicitly (reopen-based seek and H4
+/// failover use it); `seek` is the v1 SEND-path for daemons advertising
+/// `features.seek = true` (fire-and-forget SEEK frame — while `seek = false`, as
+/// today, callers use the reopen strategy in `usb_backend` instead).
 #[derive(Debug)]
 pub struct Session {
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -398,10 +707,10 @@ pub struct Session {
     credit: Arc<Mutex<CreditLedger>>,
     params: TransferParams,
     shared: Arc<Shared>,
+    sessions: Arc<AtomicUsize>,
     data_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
-    /// Kept alive so routed EVENT/CTRL traffic doesn't close mid-session.
-    /// TODO(H3): expose events to callers.
-    _ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<SinkMsg>,
+    /// Session control lane: EVENTs (caps pushes, session state) arrive here.
+    ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<SinkMsg>,
     /// Framed bytes awaiting the next bulk write (multiple frames per URB).
     pending: Vec<u8>,
     finished: bool,
@@ -411,8 +720,9 @@ impl Session {
     /// Feed source bytes. Splits into ≤[`MAX_PAYLOAD`] DATA_IN frames, reserving
     /// credit *before* queueing each frame; waits (bounded by `credit_deadline`)
     /// while the device ring is full. Errors: [`TransportError::Disconnected`] if
-    /// the link died, [`TransportError::Timeout`] on credit starvation,
-    /// [`TransportError::Protocol`] after `finish`.
+    /// the link died, [`TransportError::Timeout`] on credit starvation (H4 maps
+    /// this onto the `fallback_local` policy), [`TransportError::Protocol`] after
+    /// `finish`.
     pub async fn write(&mut self, chunk: &[u8]) -> Result<(), TransportError> {
         if self.finished {
             return Err(TransportError::Protocol("session already finished".into()));
@@ -445,9 +755,10 @@ impl Session {
         OutputStream(self.data_rx.take())
     }
 
-    /// Signal end of data: flush queued frames plus a final EOD frame (§4.2).
-    /// TODO(H3/H4): wait for the device's EOD / graceful teardown acknowledgement,
-    /// with failover when the appliance disappears.
+    /// Signal end of data: flush queued frames plus a final EOD frame (§4.2). The
+    /// device answers with its own EOD once the output ring drains, closing the
+    /// output stream. Idempotent; errors when the link is already gone are the
+    /// caller's failover cue (H4), not panics.
     pub async fn finish(&mut self) -> Result<(), TransportError> {
         if !self.finished {
             self.finished = true;
@@ -461,6 +772,96 @@ impl Session {
             self.flush_pending()?;
         }
         Ok(())
+    }
+
+    /// Graceful teardown (CTRL `close`): the daemon stops the engine and drains
+    /// the ring. Queued input is dropped first via FLUSH so a restart never
+    /// inherits stale bytes.
+    ///
+    /// Unlike the drop-path cleanup this is a *synchronous* exchange: it waits
+    /// (bounded by `open_timeout`) for the close CTRL_RESP and tolerates failure —
+    /// the device watchdog and H4 failover cover a lost acknowledgement. Waiting
+    /// matters because v1 responses carry no correlation id: a fire-and-forget
+    /// close whose RESP lands after the next `open` request would falsely ack
+    /// that open. Callers that intend to reopen (seek-by-reconnect) MUST use this
+    /// method (not just `drop`) to keep the control lane quiesced. After `close`,
+    /// writes fail with [`TransportError::Protocol`].
+    pub async fn close(&mut self) -> Result<(), TransportError> {
+        if self.finished {
+            return Ok(());
+        }
+        // FLUSH first: drop any queued input so a subsequent restart never
+        // inherits stale bytes. Daemons without flush support ignore the frame.
+        if let Ok(flush) = lock(&self.enc).push(FrameType::Flush, b"") {
+            let _ = self.out_tx.send(flush);
+        }
+        let close = serde_json::to_vec(&serde_json::json!({ "cmd": "close" }))
+            .unwrap_or_else(|_| b"{\"cmd\":\"close\"}".to_vec());
+        let sent = {
+            let mut enc = lock(&self.enc);
+            enc.push(FrameType::CtrlReq, &close)
+                .map_err(|e| TransportError::Protocol(format!("cannot encode close: {e}")))?
+        };
+        self.pending.extend_from_slice(&sent);
+        let _ = self.flush_pending();
+        self.finished = true;
+
+        // Wait for the verdict so the lane is quiesced before any successor
+        // request; timeouts/disconnects are tolerated (best-effort teardown).
+        let deadline = tokio::time::Instant::now() + self.params.open_timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            match tokio::time::timeout(left, self.ctrl_rx.recv()).await {
+                Ok(Some(SinkMsg::Resp(_))) => return Ok(()),
+                Ok(Some(SinkMsg::Event(_))) => continue, // events don't answer requests
+                Ok(None) => return Ok(()),               // lane closed: link gone or sink replaced
+                Err(_) => return Ok(()),                 // timeout: tolerated, watchdog covers
+            }
+        }
+    }
+
+    /// SEEK send-path (schema-finalised H3a): sends `{"pos":byte_offset}` on a
+    /// SEEK frame. Only useful when the capability report advertises
+    /// `features.seek = true`; v1 daemons accept-and-log, so callers requiring
+    /// real seeking use the reopen strategy (`usb_backend`). Fire-and-forget:
+    /// no CTRL_RESP is expected for SEEK frames.
+    pub async fn seek(&mut self, byte_offset: u64) -> Result<(), TransportError> {
+        if self.finished {
+            return Err(TransportError::Protocol("session already finished".into()));
+        }
+        if self.shared.lost.load(Ordering::Acquire) {
+            return Err(TransportError::Disconnected);
+        }
+        let frame = {
+            let mut enc = lock(&self.enc);
+            enc
+                .push(FrameType::Seek, &crate::usb_ctrl::seek_payload(byte_offset))
+                .map_err(|e| TransportError::Protocol(format!("cannot encode SEEK: {e}")))?
+        };
+        self.pending.extend_from_slice(&frame);
+        self.flush_pending()?;
+        Ok(())
+    }
+
+    /// Non-blocking poll of the next device EVENT (caps pushes, session-state
+    /// notifications). `None` when no event is pending or the lane closed.
+    /// `stalled`/`engine_error` events are failover hints ([`SessionEvent::is_failover_hint`]).
+    pub fn poll_event(&mut self) -> Option<SessionEvent> {
+        loop {
+            match self.ctrl_rx.try_recv() {
+                Ok(SinkMsg::Event(bytes)) => {
+                    return Some(SessionEvent::parse(&bytes).unwrap_or(SessionEvent {
+                        kind: crate::usb_ctrl::EventKind::Other("unparseable".into()),
+                        raw: bytes,
+                    }))
+                }
+                Ok(SinkMsg::Resp(_)) => continue, // responses belong to request waiters
+                Err(_) => return None,
+            }
+        }
     }
 
     /// Reserve credit for `n` source bytes, waiting for STAT updates as needed.
@@ -489,19 +890,42 @@ impl Session {
         let batch = std::mem::take(&mut self.pending);
         self.out_tx.send(batch).map_err(|_| TransportError::Disconnected)
     }
+
+    /// Queue FLUSH + CTRL `close` (best effort, no await) and mark finished.
+    fn teardown_frames(&mut self) -> Result<(), TransportError> {
+        if !self.finished {
+            self.finished = true;
+            // FLUSH first: drop any queued input so a subsequent restart never
+            // inherits stale bytes. Daemons without flush support ignore the frame.
+            if let Ok(flush) = lock(&self.enc).push(FrameType::Flush, b"") {
+                let _ = self.out_tx.send(flush);
+            }
+            let close = serde_json::to_vec(&serde_json::json!({ "cmd": "close" }))
+                .unwrap_or_else(|_| b"{\"cmd\":\"close\"}".to_vec());
+            if let Ok(frame) = lock(&self.enc).push(FrameType::CtrlReq, &close) {
+                let _ = self.out_tx.send(frame);
+            }
+            let _ = self.flush_pending();
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Best-effort: tell the device to drop queued input so an abandoned session
-        // doesn't wedge the ring. Failures are ignored (link may already be gone).
-        // TODO(H3): send a proper CTRL close request once the schema lands.
-        if !self.finished {
-            self.finished = true;
-            if let Ok(flush) = lock(&self.enc).push(FrameType::Flush, b"") {
-                let _ = self.out_tx.send(flush);
-            }
-        }
+        // Best-effort: tell the device to drop queued input and close the job so
+        // an abandoned session doesn't wedge the ring (failures ignored — the link
+        // may already be gone). Frees the session-ceiling slot exactly once.
+        //
+        // Hazard note (v1 schema has no response correlation ids): the fire-and-
+        // forget CLOSE's RESP can still be in flight when a *later* open is sent,
+        // and could falsely ack it. Callers that reopen immediately (seek-by-
+        // reconnect, H4 failover retry) MUST use `close().await` first — it waits
+        // out the exchange; open/refresh/ping additionally drain their fresh lane
+        // before sending. Pure abandons followed by much-later opens are safe
+        // because the stale RESP has arrived (and been drained) long before.
+        let _ = self.teardown_frames();
+        self.sessions.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -535,11 +959,29 @@ fn spawn_writer_thread(
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                if let Err(e) = io.write_bulk(&batch) {
-                    shared.lost.store(true, Ordering::Release);
-                    let _ = ev_tx.send(InEvent::Lost);
-                    eprintln!("warning: USB appliance write failed: {e}");
-                    break;
+                // H3a hardening: a bulk-OUT *timeout* is treated as transient and
+                // retried (the endpoint may have stalled on a glitch); any other
+                // error — or exhausting the attempts — means the link is gone.
+                // See WRITE_MAX_ATTEMPTS for the duplication caveat.
+                let mut attempt = 0;
+                loop {
+                    match io.write_bulk(&batch) {
+                        Ok(()) => break,
+                        Err(TransportError::Timeout) if attempt + 1 < WRITE_MAX_ATTEMPTS => {
+                            attempt += 1;
+                            eprintln!(
+                                "warning: USB appliance write timed out (attempt {} of {}); retrying",
+                                attempt + 1,
+                                WRITE_MAX_ATTEMPTS
+                            );
+                        }
+                        Err(e) => {
+                            shared.lost.store(true, Ordering::Release);
+                            let _ = ev_tx.send(InEvent::Lost);
+                            eprintln!("warning: USB appliance write failed: {e}");
+                            return; // threads tear down via the pump's Lost handling
+                        }
+                    }
                 }
             }
         })
@@ -558,17 +1000,40 @@ fn spawn_reader_thread(
         .spawn(move || {
             let mut dec = FrameDecoder::new();
             let mut buf = vec![0u8; READ_BUF];
+            // ZLP-stall hardening (device reality: the kernel tree has no ZLP ioctl,
+            // so exact-multiple-of-maxpacket reads can stall short): read timeouts
+            // and empty reads are KEEP-POLLING signals, never fatal — the daemon's
+            // ~15 ms STAT cadence terminates any such stall within one tick. Only
+            // total silence past `stall_deadline` (after traffic was ever seen)
+            // trips the watchdog; that covers a hung daemon whose endpoints still
+            // "succeed" slowly.
+            let mut last_data = Instant::now();
+            let mut ever_received = false;
             loop {
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
                 match io.read_bulk(&mut buf, params.read_poll) {
-                    Ok(0) => continue,
+                    Ok(0) => continue, // empty transfer: keep polling
                     Ok(n) => {
+                        ever_received = true;
+                        last_data = Instant::now();
                         dec.feed(&buf[..n]);
                         drain_decoded(&mut dec, &ev_tx, &credit);
                     }
-                    Err(TransportError::Timeout) => continue,
+                    Err(TransportError::Timeout) => {
+                        if ever_received && last_data.elapsed() > params.stall_deadline {
+                            shared.lost.store(true, Ordering::Release);
+                            let _ = ev_tx.send(InEvent::Lost);
+                            eprintln!(
+                                "warning: USB appliance silent for {:.1}s (watchdog, deadline {:.1}s)",
+                                last_data.elapsed().as_secs_f64(),
+                                params.stall_deadline.as_secs_f64()
+                            );
+                            break;
+                        }
+                        continue;
+                    }
                     Err(e) => {
                         // Pipe broke (device pulled, endpoint stalled): surface once.
                         shared.lost.store(true, Ordering::Release);
@@ -587,6 +1052,8 @@ fn spawn_reader_thread(
 /// Decode whatever complete frames the reader buffer holds and forward them.
 /// Defensive per §9: the proto decoder rejects/resyncs hostile input; STAT payloads
 /// are length-validated here; anything malformed is logged and skipped, never fatal.
+/// A tripped flood guard is surfaced to the pump as a synthetic `stalled` session
+/// event (H4 degraded-marking cue) without killing the reader thread.
 fn drain_decoded(
     dec: &mut FrameDecoder,
     ev_tx: &tokio::sync::mpsc::UnboundedSender<InEvent>,
@@ -605,10 +1072,10 @@ fn drain_decoded(
                     Err(e) => eprintln!("warning: malformed STAT payload ignored: {e}"),
                 },
                 FrameType::CtrlResp => {
-                    let _ = ev_tx.send(InEvent::Ctrl(f.payload.to_vec()));
+                    let _ = ev_tx.send(InEvent::Resp(f.payload.to_vec()));
                 }
                 FrameType::Event => {
-                    let _ = ev_tx.send(InEvent::Ctrl(f.payload.to_vec()));
+                    let _ = ev_tx.send(InEvent::Event(f.payload.to_vec()));
                 }
                 FrameType::Eod => {
                     let _ = ev_tx.send(InEvent::Eod);
@@ -620,21 +1087,33 @@ fn drain_decoded(
             Ok(None) => break,
             Err(e) => {
                 // Flood guard tripped or unrecoverable region: the bad bytes were
-                // discarded by the decoder; log and let the next read resync.
+                // discarded by the decoder; log, give the pump a defence-trip cue
+                // and let the next read resync.
                 eprintln!("warning: USB appliance input rejected: {e}");
+                let synthetic = serde_json::json!({
+                    "event": "session",
+                    "state": "stalled",
+                    "detail": format!("decoder defence: {e}"),
+                });
+                if let Ok(payload) = serde_json::to_vec(&synthetic) {
+                    let _ = ev_tx.send(InEvent::Event(payload));
+                }
                 break;
             }
         }
     }
 }
 
-/// Async pump: routes decoded device events to the active session's sinks. Credit is
-/// applied on the reader thread (it owns the authoritative STAT stream). Ends when
-/// the reader thread goes away, closing any dangling sinks so streams terminate.
+/// Async pump: routes decoded device events to the active session's sinks and into
+/// the capability cache. Credit is applied on the reader thread (it owns the
+/// authoritative STAT stream). Ends when the reader thread goes away, closing any
+/// dangling sinks so streams terminate.
 async fn pump(
     mut ev_rx: tokio::sync::mpsc::UnboundedReceiver<InEvent>,
     sinks: Arc<Mutex<Sinks>>,
     shared: Arc<Shared>,
+    caps: Arc<Mutex<Option<Arc<CapsReport>>>>,
+    degraded: Arc<Mutex<Option<String>>>,
 ) {
     while let Some(ev) = ev_rx.recv().await {
         match ev {
@@ -643,12 +1122,23 @@ async fn pump(
                     let _ = tx.send(b); // consumer gone → drop silently
                 }
             }
-            InEvent::Ctrl(payload) => {
-                // Skeleton: CTRL_RESP and EVENT share one routing lane; the responder
-                // distinguishes them by inspecting the JSON. TODO(H3): split lanes.
-                if let Some(tx) = lock(&sinks).ctrl.as_ref() {
-                    let _ = tx.send(SinkMsg::Resp(payload));
+            InEvent::Resp(payload) => broadcast_ctrl(&sinks, &SinkMsg::Resp(payload)),
+            InEvent::Event(payload) => {
+                // H3a caps rule 1: a capabilities EVENT refreshes the cache
+                // passively (no CTRL round-trip needed) and clears any degraded
+                // marking — fresh, trustworthy device info just arrived.
+                // Session-state events ride the same lane; callers interpret them
+                // via SessionEvent::parse.
+                let is_caps = SessionEvent::parse(&payload)
+                    .map(|e| e.kind == crate::usb_ctrl::EventKind::Capabilities)
+                    .unwrap_or(false);
+                if is_caps {
+                    if let Ok(report) = CapsReport::extract(&payload) {
+                        *lock(&caps) = Some(Arc::new(report));
+                        *lock(&degraded) = None;
+                    }
                 }
+                broadcast_ctrl(&sinks, &SinkMsg::Event(payload));
             }
             InEvent::Eod => {
                 let mut s = lock(&sinks);
@@ -658,54 +1148,174 @@ async fn pump(
                 shared.lost.store(true, Ordering::Release);
                 let mut s = lock(&sinks);
                 s.data = None;
-                s.ctrl = None;
+                s.ctrl.clear(); // waiters see their lanes close → Disconnected
             }
         }
     }
     let mut s = lock(&sinks);
     s.data = None;
-    s.ctrl = None;
+    s.ctrl.clear();
+}
+
+/// Deliver a control message to every subscribed lane, pruning closed ones so
+/// transient caps/ping waiters never accumulate.
+fn broadcast_ctrl(sinks: &Mutex<Sinks>, msg: &SinkMsg) {
+    let mut s = lock(sinks);
+    s.ctrl.retain(|tx| !tx.is_closed());
+    for tx in &s.ctrl {
+        let cloned = match msg {
+            SinkMsg::Resp(b) => SinkMsg::Resp(b.clone()),
+            SinkMsg::Event(b) => SinkMsg::Event(b.clone()),
+        };
+        let _ = tx.send(cloned);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Live libusb backend (feature `usb`)
 // ---------------------------------------------------------------------------
 
-/// Presence check used by the probe decision hook (step H3 prep). Cheap enough for
-/// skeletons (one enumeration); TODO(H3): cache + make async for the hot path.
+/// Presence check used by the probe decision hook (step H3 prep): single VID/PID
+/// pair, no class filtering. Kept for the existing hook/tests; multi-target
+/// discovery with vendor-class matching is [`appliance_present_any`].
 pub fn appliance_present(vid: u16, pid: u16) -> bool {
+    appliance_present_any(&[Target { vid, pid }], false).is_some()
+}
+
+/// Multi-target presence check (H3a discovery rules): scan the bus once, match
+/// every target in priority order, optionally require a vendor-specific (0xFF)
+/// interface — the composite gadget keeps device-default VID/PIDs until D1 pins
+/// them, so the class bit is what distinguishes *our* function from look-alikes.
+/// The first config-list match wins; concurrent matches are logged, not opened.
+/// Without the `usb` feature (static musl QNAP release) this always reports
+/// absent — gracefully, never an error.
+pub fn appliance_present_any(targets: &[Target], require_vendor_class: bool) -> Option<Target> {
     #[cfg(feature = "usb")]
     {
-        find_device(vid, pid).is_ok()
+        scan_bus(targets, require_vendor_class).ok().map(|(_, t)| t)
     }
     #[cfg(not(feature = "usb"))]
     {
-        let _ = (vid, pid);
-        false // built without libusb support: treat the appliance as absent
+        let _ = (targets, require_vendor_class);
+        None // built without libusb support: treat the appliance as absent
     }
 }
 
+/// One bus-scan candidate: (target priority index, target, device).
 #[cfg(feature = "usb")]
-fn find_device(vid: u16, pid: u16) -> Result<rusb::Device<rusb::Context>, TransportError> {
+type Matched = (usize, Target, rusb::Device<rusb::Context>);
+
+/// Enumerate and pick a device per [`appliance_present_any`] rules. Returns the
+/// chosen libusb device together with the target it matched.
+#[cfg(feature = "usb")]
+fn scan_bus(
+    targets: &[Target],
+    require_vendor_class: bool,
+) -> Result<(rusb::Device<rusb::Context>, Target), TransportError> {
     use rusb::UsbContext as _;
     let ctx = rusb::Context::new().map_err(io_err)?;
     let list = ctx.devices().map_err(io_err)?;
+    let Some(primary) = targets.first() else {
+        return Err(TransportError::DeviceNotFound { vid: DEFAULT_VID, pid: DEFAULT_PID });
+    };
+
+    // Collect (priority, target, device) for every VID/PID match, then apply the
+    // class filter. If the filter removes everything but VID/PID matches existed,
+    // fall back to the unfiltered set with a warning: a mis-set filter bit must
+    // not blind discovery of the real appliance.
+    let mut matched: Vec<Matched> = Vec::new();
     for dev in list.iter() {
         let Ok(desc) = dev.device_descriptor() else { continue };
-        if desc.vendor_id() == vid && desc.product_id() == pid {
-            return Ok(dev);
+        if let Some(t) = targets.iter().find(|t| t.vid == desc.vendor_id() && t.pid == desc.product_id()) {
+            let idx = targets.iter().position(|x| x == t).unwrap_or(usize::MAX);
+            matched.push((idx, *t, dev));
         }
     }
-    Err(TransportError::DeviceNotFound { vid, pid })
+    if matched.is_empty() {
+        return Err(TransportError::DeviceNotFound { vid: primary.vid, pid: primary.pid });
+    }
+    let passes_filter = |m: &Matched| {
+        !require_vendor_class || has_vendor_interface(&m.2)
+    };
+    let mut keep: Vec<usize> = (0..matched.len()).filter(|&i| passes_filter(&matched[i])).collect();
+    if keep.is_empty() {
+        let names: Vec<String> = matched.iter().map(|m| describe(&m.2)).collect();
+        eprintln!(
+            "warning: usb devices {} matched by VID/PID but none expose a vendor (0xFF) interface; falling back to VID/PID-only match",
+            names.join(", ")
+        );
+        keep = (0..matched.len()).collect();
+    }
+    // Priority order: smallest target index wins.
+    keep.sort_by_key(|&i| matched[i].0);
+    if keep.len() > 1 {
+        let rest: Vec<String> = keep[1..]
+            .iter()
+            .map(|&i| format!("{} ({})", matched[i].1.spec(), describe(&matched[i].2)))
+            .collect();
+        eprintln!(
+            "usb discovery: picked {} ({}); also present, not opened: {}",
+            matched[keep[0]].1.spec(),
+            describe(&matched[keep[0]].2),
+            rest.join(", ")
+        );
+    }
+    let chosen = keep.remove(0);
+    let (_, target, dev) = matched.swap_remove(chosen);
+    Ok((dev, target))
 }
 
-/// Connect to the appliance by VID/PID (production entry point, §5/H1).
 #[cfg(feature = "usb")]
-pub async fn connect(vid: u16, pid: u16, params: TransferParams) -> Result<Appliance, TransportError> {
+fn has_vendor_interface(dev: &rusb::Device<rusb::Context>) -> bool {
+    // The active configuration carries the bound interfaces; fall back to config
+    // 1 when nothing is active yet (freshly enumerated gadget).
+    let cfg = dev
+        .active_config_descriptor()
+        .or_else(|_| dev.config_descriptor(1))
+        .or_else(|_| dev.config_descriptor(0));
+    let Ok(cfg) = cfg else { return false };
+    cfg.interfaces()
+        .flat_map(|i| i.descriptors())
+        .any(|d| d.class_code() == 0xFF)
+}
+
+#[cfg(feature = "usb")]
+fn describe(dev: &rusb::Device<rusb::Context>) -> String {
+    format!("{} on bus {} addr {}", dev_vid_pid(dev), dev.bus_number(), dev.address())
+}
+
+#[cfg(feature = "usb")]
+fn dev_vid_pid(dev: &rusb::Device<rusb::Context>) -> String {
+    match dev.device_descriptor() {
+        Ok(d) => format!("{:#06x}:{:#06x}", d.vendor_id(), d.product_id()),
+        Err(_) => "????".to_string(),
+    }
+}
+
+/// Connect to the appliance: tries every target in priority order inside one
+/// blocking open (production entry point, §5/H1 + H3a discovery rules). Zero
+/// candidates → [`TransportError::DeviceNotFound`] for the primary target — the
+/// clean "no appliance" path callers already handle.
+pub async fn connect_targets(
+    targets: &[Target],
+    require_vendor_class: bool,
+    params: TransferParams,
+) -> Result<Appliance, TransportError> {
+    let targets = targets.to_vec();
     Appliance::connect_with(
         move || {
-            let dev = find_device(vid, pid)?;
-            open_appliance_io(dev)
+            #[cfg(feature = "usb")]
+            {
+                let (dev, target) = scan_bus(&targets, require_vendor_class)?;
+                eprintln!("usb appliance connected: {} ({})", target.spec(), describe(&dev));
+                return open_appliance_io(dev);
+            }
+            #[cfg(not(feature = "usb"))]
+            {
+                let p = targets.first().copied().unwrap_or(Target { vid: DEFAULT_VID, pid: DEFAULT_PID });
+                let _ = require_vendor_class;
+                Err(TransportError::DeviceNotFound { vid: p.vid, pid: p.pid })
+            }
         },
         params,
     )
@@ -720,19 +1330,18 @@ fn open_appliance_io(
     // Select the gadget's configuration (single-config composites: config 1).
     let cfg_num = device.active_config_descriptor().map(|c| c.number()).unwrap_or(1);
     handle.set_active_configuration(cfg_num).map_err(io_err)?;
-    // Vendor-specific interface: detach any bound kernel driver, best effort.
-    if handle.kernel_driver_active(0).unwrap_or(false) {
-        let _ = handle.detach_kernel_driver(0);
-    }
-    handle.claim_interface(0).map_err(io_err)?;
 
-    // Discover the bulk endpoint pair from the active configuration (§11/D1:
-    // bulk OUT + bulk IN on the f_fs function). Interfaces carry alternate
-    // settings; each setting carries the endpoint descriptors.
-    let mut out_ep: Option<u8> = None;
-    let mut in_ep: Option<u8> = None;
+    // Pick OUR function's interface (H3a composite hardening): the gadget bundles
+    // other functions next to ffs.tc — notably the RNDIS rescue path, which also
+    // owns bulk endpoints. Claiming interface 0 blindly could grab RNDIS, so scan
+    // for the interface carrying a bulk OUT+IN pair, preferring the vendor-specific
+    // (class 0xFF) one per the D1 descriptor plan.
     let cfg_desc = device.active_config_descriptor().map_err(io_err)?;
+    let mut candidates: Vec<(bool, u8, u8, u8)> = Vec::new(); // (vendor, iface, out_ep, in_ep)
     for iface in cfg_desc.interfaces() {
+        let vendor = iface.descriptors().any(|d| d.class_code() == 0xFF);
+        let mut out_ep: Option<u8> = None;
+        let mut in_ep: Option<u8> = None;
         for setting in iface.descriptors() {
             for ep in setting.endpoint_descriptors() {
                 if ep.transfer_type() != rusb::TransferType::Bulk {
@@ -746,12 +1355,28 @@ fn open_appliance_io(
                 }
             }
         }
+        if let (Some(o), Some(i)) = (out_ep, in_ep) {
+            candidates.push((vendor, iface.number(), o, i));
+        }
     }
-    let (Some(out_ep), Some(in_ep)) = (out_ep, in_ep) else {
+    let chosen = candidates.iter().find(|c| c.0).or_else(|| candidates.first());
+    let Some((vendor, iface_num, out_ep, in_ep)) = chosen.copied() else {
         return Err(TransportError::Protocol(
             "gadget exposes no bulk OUT+IN endpoint pair (is the f_fs function bound?)".into(),
         ));
     };
+    if !vendor {
+        eprintln!(
+            "warning: no vendor-class (0xFF) interface with a bulk pair; using interface {} of the composite",
+            iface_num
+        );
+    }
+    // Detach any bound kernel driver for OUR interface, then claim it.
+    if handle.kernel_driver_active(iface_num).unwrap_or(false) {
+        let _ = handle.detach_kernel_driver(iface_num);
+    }
+    handle.claim_interface(iface_num).map_err(io_err)?;
+
     Ok((
         Box::new(LibusbWrite { handle: Arc::clone(&handle), out_ep }),
         Box::new(LibusbRead { handle, in_ep }),
@@ -841,6 +1466,10 @@ impl Drop for HotplugMonitor {
 
 struct IdentForwarder {
     tx: tokio::sync::mpsc::UnboundedSender<DeviceIdent>,
+    /// H3a multi-target discovery: the monitor registers unfiltered (rusb's
+    /// builder accepts one VID/PID at a time) and applies the config target
+    /// list here, where checking identity is cheap and callback-safe.
+    targets: Vec<Target>,
 }
 
 #[cfg(feature = "usb")]
@@ -860,6 +1489,9 @@ impl IdentForwarder {
     /// cheap identity and forward it; consumers re-enumerate to act on it.
     fn forward(&self, device: rusb::Device<rusb::Context>) {
         if let Ok(desc) = device.device_descriptor() {
+            if !self.targets.iter().any(|t| t.vid == desc.vendor_id() && t.pid == desc.product_id()) {
+                return; // not an appliance candidate: ignore silently
+            }
             let _ = self.tx.send(DeviceIdent {
                 vid: desc.vendor_id(),
                 pid: desc.product_id(),
@@ -870,22 +1502,24 @@ impl IdentForwarder {
     }
 }
 
-/// Register VID/PID-filtered hotplug callbacks (§5: "hotplug via rusb context
-/// hotplug"). Arrivals/departures surface on the returned receiver; already-connected
-/// matching devices are reported immediately (LIBUSB_HOTPLUG_ENUMERATE). H4 consumes
-/// this for failover/reconnect.
+/// Register hotplug callbacks for every configured target (§5: "hotplug via rusb
+/// context hotplug"). Arrivals/departures surface on the returned receiver;
+/// already-connected matching devices are reported immediately
+/// (LIBUSB_HOTPLUG_ENUMERATE). H4 consumes this for failover/reconnect.
 #[cfg(feature = "usb")]
 pub fn spawn_hotplug_monitor(
-    vid: u16,
-    pid: u16,
+    targets: &[Target],
 ) -> Result<(HotplugMonitor, tokio::sync::mpsc::UnboundedReceiver<DeviceIdent>), TransportError> {
     use rusb::UsbContext as _;
     let ctx = rusb::Context::new().map_err(io_err)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DeviceIdent>();
     let mut builder = rusb::HotplugBuilder::new();
-    builder.vendor_id(vid).product_id(pid).enumerate(true);
+    builder.enumerate(true);
     let registration = builder
-        .register(&ctx, Box::new(IdentForwarder { tx: tx.clone() }))
+        .register(
+            &ctx,
+            Box::new(IdentForwarder { tx: tx.clone(), targets: targets.to_vec() }),
+        )
         .map_err(io_err)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let ctx_thread = ctx.clone();
