@@ -3,6 +3,10 @@ name = "nasjelly"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["proto"]
+resolver = "3"
+
 [dependencies]
 axum = "0.8"
 libc = "0.2"
