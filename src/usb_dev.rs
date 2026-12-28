@@ -483,6 +483,7 @@ impl Appliance {
             ctrl_rx,
             pending: Vec::new(),
             finished: false,
+            torn_down: false,
         })
     }
 
@@ -714,6 +715,9 @@ pub struct Session {
     /// Framed bytes awaiting the next bulk write (multiple frames per URB).
     pending: Vec<u8>,
     finished: bool,
+    /// True once a teardown (close exchange or drop-path frames) was issued;
+    /// makes `close` idempotent and the Drop cleanup a no-op.
+    torn_down: bool,
 }
 
 impl Session {
@@ -787,13 +791,16 @@ impl Session {
     /// method (not just `drop`) to keep the control lane quiesced. After `close`,
     /// writes fail with [`TransportError::Protocol`].
     pub async fn close(&mut self) -> Result<(), TransportError> {
-        if self.finished {
+        if self.torn_down {
             return Ok(());
         }
-        // FLUSH first: drop any queued input so a subsequent restart never
-        // inherits stale bytes. Daemons without flush support ignore the frame.
-        if let Ok(flush) = lock(&self.enc).push(FrameType::Flush, b"") {
-            let _ = self.out_tx.send(flush);
+        // FLUSH first (only while the data phase is still open): drop any queued
+        // input so a subsequent restart never inherits stale bytes. Daemons
+        // without flush support ignore the frame.
+        if !self.finished {
+            if let Ok(flush) = lock(&self.enc).push(FrameType::Flush, b"") {
+                let _ = self.out_tx.send(flush);
+            }
         }
         let close = serde_json::to_vec(&serde_json::json!({ "cmd": "close" }))
             .unwrap_or_else(|_| b"{\"cmd\":\"close\"}".to_vec());
@@ -805,6 +812,7 @@ impl Session {
         self.pending.extend_from_slice(&sent);
         let _ = self.flush_pending();
         self.finished = true;
+        self.torn_down = true;
 
         // Wait for the verdict so the lane is quiesced before any successor
         // request; timeouts/disconnects are tolerated (best-effort teardown).
@@ -891,9 +899,12 @@ impl Session {
         self.out_tx.send(batch).map_err(|_| TransportError::Disconnected)
     }
 
-    /// Queue FLUSH + CTRL `close` (best effort, no await) and mark finished.
+    /// Queue FLUSH + CTRL `close` (best effort, no await) and mark the session
+    /// torn down. Used by the Drop path; an explicit `close().await` beforehand
+    /// makes this a no-op.
     fn teardown_frames(&mut self) -> Result<(), TransportError> {
-        if !self.finished {
+        if !self.torn_down {
+            self.torn_down = true;
             self.finished = true;
             // FLUSH first: drop any queued input so a subsequent restart never
             // inherits stale bytes. Daemons without flush support ignore the frame.

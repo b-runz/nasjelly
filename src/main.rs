@@ -10,6 +10,8 @@ mod stream;
 // Wired into the `usb-transcode-test` debug command and (from H3b) the playback
 // pipeline behind `[usb_device] enable`; some items intentionally have no
 // in-binary caller until their step lands, hence the allow.
+#[allow(dead_code)] // call sites land with the H3b API wiring and H4 supervisor
+mod usb_backend;
 #[allow(dead_code)]
 mod usb_ctrl;
 #[allow(dead_code)]
