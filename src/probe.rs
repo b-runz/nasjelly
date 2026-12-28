@@ -38,7 +38,10 @@ pub fn usb_backend_candidate(
         return BackendCandidate::LocalOnly;
     }
     if present(usb.vid, usb.pid) {
-        BackendCandidate::UsbAppliance { vid: usb.vid, pid: usb.pid }
+        BackendCandidate::UsbAppliance {
+            vid: usb.vid,
+            pid: usb.pid,
+        }
     } else {
         BackendCandidate::LocalOnly
     }
@@ -178,7 +181,14 @@ impl Prober {
             return Ok(info.clone());
         }
         let out = Command::new(&self.ffprobe)
-            .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
             .arg(path)
             .stdin(std::process::Stdio::null())
             .output()
@@ -218,11 +228,20 @@ mod tests {
         usb.vid = 0xABCD;
         usb.pid = 0x1234;
         assert_eq!(
-            usb_backend_candidate(&usb, |v, p| { assert_eq!((v, p), (0xABCD, 0x1234)); true }),
-            BackendCandidate::UsbAppliance { vid: 0xABCD, pid: 0x1234 }
+            usb_backend_candidate(&usb, |v, p| {
+                assert_eq!((v, p), (0xABCD, 0x1234));
+                true
+            }),
+            BackendCandidate::UsbAppliance {
+                vid: 0xABCD,
+                pid: 0x1234
+            }
         );
         // enabled but absent → unchanged local-only behaviour
-        assert_eq!(usb_backend_candidate(&usb, |_v, _p| false), BackendCandidate::LocalOnly);
+        assert_eq!(
+            usb_backend_candidate(&usb, |_v, _p| false),
+            BackendCandidate::LocalOnly
+        );
     }
 
     #[test]

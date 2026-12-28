@@ -7,7 +7,7 @@
 //! one garbage run is spliced in, and everything arrives in random-sized chunks.
 
 use nasjelly_tc_proto::codec::{Encoder, FrameDecoder, MAX_BUFFERED};
-use nasjelly_tc_proto::flow::{StatPayload, STAT_PAYLOAD_LEN};
+use nasjelly_tc_proto::flow::{STAT_PAYLOAD_LEN, StatPayload};
 use nasjelly_tc_proto::frame::{FrameType, MAX_PAYLOAD};
 use nasjelly_tc_proto::seq::{SeqOutcome, SeqTracker};
 
@@ -31,7 +31,9 @@ struct Rec {
 
 /// Deterministic pseudo-random content; the mixing catches any offset misalignment.
 fn content(n: usize) -> Vec<u8> {
-    (0..n).map(|i| i.wrapping_mul(2654435761 >> if i % 3 == 0 { 8 } else { 3 }) as u8).collect()
+    (0..n)
+        .map(|i| i.wrapping_mul(2654435761 >> if i % 3 == 0 { 8 } else { 3 }) as u8)
+        .collect()
 }
 
 #[test]
@@ -50,7 +52,9 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
         let take = (data.len() - pos).min(1000 + (i * 7919) % 64_536);
         if i % 8 == 7 {
             // interleave a STAT credit report every eighth data frame
-            let stat = StatPayload { free_input_bytes: (1024 + (i * 13) % 60_000) as u32 };
+            let stat = StatPayload {
+                free_input_bytes: (1024 + (i * 13) % 60_000) as u32,
+            };
             let seq = enc.next_seq();
             let bytes = enc.push(FrameType::Stat, &stat.encode()).unwrap();
             let start = wire.len();
@@ -73,7 +77,15 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
         wire.extend_from_slice(&bytes);
         let corrupt = CORRUPT.contains(&i);
         let dup = DUPLICATE.contains(&i);
-        recs.push(Rec { ty: FrameType::DataIn, seq, payload, start, len: bytes.len(), corrupt, dup });
+        recs.push(Rec {
+            ty: FrameType::DataIn,
+            seq,
+            payload,
+            start,
+            len: bytes.len(),
+            corrupt,
+            dup,
+        });
         if dup {
             // re-delivery: the same frame bytes appear again immediately after
             wire.extend_from_slice(&bytes);
@@ -89,7 +101,10 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
         i += 1;
     }
     let n_data = i;
-    assert!(n_data > *CORRUPT.iter().max().unwrap(), "test needs more frames than corrupt indexes");
+    assert!(
+        n_data > *CORRUPT.iter().max().unwrap(),
+        "test needs more frames than corrupt indexes"
+    );
     // trailing EOD marks end of the host→device flow
     let eod_seq = enc.next_seq();
     let eod_bytes = enc.push(FrameType::Eod, b"").unwrap();
@@ -109,7 +124,9 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
     // destroy the chosen frames in place (0xAB carries no magic, so resync is exact)
     let mut corrupted_payload = 0usize;
     for r in recs.iter_mut().filter(|r| r.corrupt) {
-        wire[r.start..r.start + r.len].iter_mut().for_each(|b| *b = 0xAB);
+        wire[r.start..r.start + r.len]
+            .iter_mut()
+            .for_each(|b| *b = 0xAB);
         corrupted_payload += r.payload.len();
     }
 
@@ -126,7 +143,9 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
         expected.push((
             r.seq,
             if gap_pending > 0 {
-                let o = SeqOutcome::Gap { missed: gap_pending };
+                let o = SeqOutcome::Gap {
+                    missed: gap_pending,
+                };
                 gap_pending = 0;
                 o
             } else {
@@ -142,7 +161,9 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
     // ---- deliver in random-sized chunks and decode ----------------------------
     let mut seed: u64 = 0x5EED_1234_ABCD_0001;
     let mut next_rand = move || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         seed >> 33
     };
     let mut dec = FrameDecoder::new();
@@ -175,7 +196,10 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
 
     // ---- verify recovery semantics --------------------------------------------
     // 1. Exactly the surviving frames arrived, classified exactly as predicted.
-    assert_eq!(actual, expected, "decoded stream must match the structural expectation");
+    assert_eq!(
+        actual, expected,
+        "decoded stream must match the structural expectation"
+    );
     assert_eq!(decoded.len(), expected.len());
 
     // 2. Every decoded frame carries the payload and type its recorder recorded.
@@ -183,9 +207,16 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
     let mut recovered_data_bytes = 0usize;
     let mut seen_eod = 0;
     for f in &decoded {
-        let r = by_seq.get(&f.seq).unwrap_or_else(|| panic!("decoded unknown seq {}", f.seq));
+        let r = by_seq
+            .get(&f.seq)
+            .unwrap_or_else(|| panic!("decoded unknown seq {}", f.seq));
         assert_eq!(f.ty, r.ty, "seq {} type mismatch", f.seq);
-        assert_eq!(f.payload.as_ref(), r.payload.as_slice(), "seq {} payload mismatch", f.seq);
+        assert_eq!(
+            f.payload.as_ref(),
+            r.payload.as_slice(),
+            "seq {} payload mismatch",
+            f.seq
+        );
         if f.ty == FrameType::Eod {
             seen_eod += 1;
         }
@@ -199,7 +230,11 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
     }
     assert_eq!(recovered_data_bytes, TOTAL - corrupted_payload);
     assert_eq!(seen_eod, 1, "exactly one EOD");
-    assert_eq!(decoded.last().map(|f| f.ty), Some(FrameType::Eod), "EOD arrives last");
+    assert_eq!(
+        decoded.last().map(|f| f.ty),
+        Some(FrameType::Eod),
+        "EOD arrives last"
+    );
 
     // 3. Decoder health counters: all frames parsed, hostile regions resynced past.
     assert_eq!(dec.stats().frames, decoded.len() as u64);
@@ -227,7 +262,10 @@ fn pushes_megabytes_through_lossy_delivery_and_recovers() {
             decoded2.push(f);
         }
     }
-    assert_eq!(decoded2, decoded, "delivery segmentation must not change results");
+    assert_eq!(
+        decoded2, decoded,
+        "delivery segmentation must not change results"
+    );
 }
 
 #[test]
@@ -238,7 +276,9 @@ fn stat_payloads_survive_the_wire_intact() {
     let mut wire = Vec::new();
     let mut expected = Vec::new();
     for v in [0u32, 1, 1024, 65_535, u32::MAX] {
-        let s = StatPayload { free_input_bytes: v };
+        let s = StatPayload {
+            free_input_bytes: v,
+        };
         let bytes = s.encode();
         assert_eq!(bytes.len(), STAT_PAYLOAD_LEN);
         wire.extend_from_slice(&enc.push(FrameType::Stat, &bytes).unwrap());

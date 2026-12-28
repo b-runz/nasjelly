@@ -232,14 +232,19 @@ impl CapsReport {
         let major = ver.split(['.', '-']).next().unwrap_or("").parse::<u32>();
         match major {
             Ok(0) => Ok(()),
-            Ok(m) => Err(format!("caps schema major version {m} unsupported (host implements 0.x)")),
+            Ok(m) => Err(format!(
+                "caps schema major version {m} unsupported (host implements 0.x)"
+            )),
             Err(_) => Err(format!("unparseable caps schema version {ver:?}")),
         }
     }
 
     /// Does the appliance hardware/software decode this (source) video codec?
     pub fn decodes_video(&self, codec: &str) -> bool {
-        self.profiles.decode.iter().any(|e| e.codec.eq_ignore_ascii_case(codec))
+        self.profiles
+            .decode
+            .iter()
+            .any(|e| e.codec.eq_ignore_ascii_case(codec))
     }
 
     /// First advertised encoder (v1: the device picks it; we only report/log).
@@ -250,7 +255,10 @@ impl CapsReport {
     /// Can the appliance decode this source audio codec? (`audio_note` explains
     /// gaps like DTS → always re-AAC.)
     pub fn decodes_audio(&self, codec: &str) -> bool {
-        self.profiles.audio_decode.iter().any(|c| c.eq_ignore_ascii_case(codec))
+        self.profiles
+            .audio_decode
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(codec))
     }
 
     /// Apply the limits to an outgoing profile in place. Returns notes describing
@@ -282,8 +290,18 @@ impl CapsReport {
 
     /// One-line summary for logs and the test-harness report.
     pub fn summary(&self) -> String {
-        let dec: Vec<&str> = self.profiles.decode.iter().map(|e| e.codec.as_str()).collect();
-        let enc: Vec<&str> = self.profiles.encode.iter().map(|e| e.codec.as_str()).collect();
+        let dec: Vec<&str> = self
+            .profiles
+            .decode
+            .iter()
+            .map(|e| e.codec.as_str())
+            .collect();
+        let enc: Vec<&str> = self
+            .profiles
+            .encode
+            .iter()
+            .map(|e| e.codec.as_str())
+            .collect();
         format!(
             "mode={} daemon={} {} proto=v{} limits={}x{}@{} <= {}kbps sessions={} \
              decode=[{}] encode=[{}] audio_dec=[{}] audio_enc=[{}] seek={} echo={}",
@@ -348,7 +366,11 @@ pub fn negotiate(
     };
     let Some(caps) = caps else {
         notes.push("no capability report: profile unclamped (degraded device; refusals caught by failover)".into());
-        return Ok(Negotiated { profile, notes, encoder: None });
+        return Ok(Negotiated {
+            profile,
+            notes,
+            encoder: None,
+        });
     };
 
     if caps.daemon.proto_version != nasjelly_tc_proto::frame::VERSION {
@@ -359,7 +381,10 @@ pub fn negotiate(
         ));
     }
     if !caps.decodes_video(&profile.video) {
-        reasons.push(format!("video codec {} not in appliance decode list", profile.video));
+        reasons.push(format!(
+            "video codec {} not in appliance decode list",
+            profile.video
+        ));
     }
     // Source dimensions describe the *input*; they cannot be clamped, only refused.
     if let (Some(w), Some(h)) = (profile.width, profile.height) {
@@ -377,7 +402,10 @@ pub fn negotiate(
             } else {
                 format!(" (appliance note: {})", caps.profiles.audio_note)
             };
-            reasons.push(format!("audio codec {} not decodable by appliance{note}", a.codec));
+            reasons.push(format!(
+                "audio codec {} not decodable by appliance{note}",
+                a.codec
+            ));
         }
     }
     caps.clamp(&mut profile, &mut notes);
@@ -385,7 +413,11 @@ pub fn negotiate(
         return Err(reasons);
     }
     let encoder = caps.default_encoder().map(|e| e.codec.clone());
-    Ok(Negotiated { profile, notes, encoder })
+    Ok(Negotiated {
+        profile,
+        notes,
+        encoder,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -433,19 +465,25 @@ impl SessionEvent {
         } else {
             EventKind::Other(event.to_string())
         };
-        Some(SessionEvent { kind, raw: bytes.to_vec() })
+        Some(SessionEvent {
+            kind,
+            raw: bytes.to_vec(),
+        })
     }
 
     /// True for the events that should push a session towards failover (H4).
     pub fn is_failover_hint(&self) -> bool {
-        matches!(self.kind, EventKind::SessionStalled | EventKind::EngineError)
+        matches!(
+            self.kind,
+            EventKind::SessionStalled | EventKind::EngineError
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{StreamKind, Stream};
+    use crate::probe::{Stream, StreamKind};
 
     /// The canonical caps JSON from the device README, lightly trimmed.
     const CAPS_JSON: &str = r#"{
@@ -533,7 +571,10 @@ mod tests {
         let c = CapsReport::extract(wrapped.as_bytes()).unwrap();
         assert_eq!(c.daemon.name, "nasjelly-tcd");
         // {"event":"capabilities", …inlined…} (EVENT carrier)
-        let inlined = format!(r#"{{"event":"capabilities",{}}}"#, &CAPS_JSON[1..CAPS_JSON.len() - 1]);
+        let inlined = format!(
+            r#"{{"event":"capabilities",{}}}"#,
+            &CAPS_JSON[1..CAPS_JSON.len() - 1]
+        );
         let c = CapsReport::extract(inlined.as_bytes()).unwrap();
         assert_eq!(c.limits.max_fps, 30);
         // bare object
@@ -559,7 +600,10 @@ mod tests {
         assert_eq!(n.profile.video, "hevc");
         assert_eq!(n.profile.width, Some(1920));
         assert_eq!(n.profile.height, Some(800));
-        assert_eq!(n.profile.video_bitrate_kbps, Some(DEFAULT_TARGET_VIDEO_BITRATE_KBPS));
+        assert_eq!(
+            n.profile.video_bitrate_kbps,
+            Some(DEFAULT_TARGET_VIDEO_BITRATE_KBPS)
+        );
         assert_eq!(n.encoder.as_deref(), Some("h264"));
         assert!(n.notes.is_empty());
     }
@@ -635,10 +679,22 @@ mod tests {
     #[test]
     fn parses_session_events() {
         let mk = |s: &str| SessionEvent::parse(s.as_bytes()).unwrap();
-        assert_eq!(mk(r#"{"event":"capabilities"}"#).kind, EventKind::Capabilities);
-        assert_eq!(mk(r#"{"event":"session","state":"started"}"#).kind, EventKind::SessionStarted);
-        assert_eq!(mk(r#"{"event":"session","state":"stalled"}"#).kind, EventKind::SessionStalled);
-        assert_eq!(mk(r#"{"event":"session","state":"engine_error"}"#).kind, EventKind::EngineError);
+        assert_eq!(
+            mk(r#"{"event":"capabilities"}"#).kind,
+            EventKind::Capabilities
+        );
+        assert_eq!(
+            mk(r#"{"event":"session","state":"started"}"#).kind,
+            EventKind::SessionStarted
+        );
+        assert_eq!(
+            mk(r#"{"event":"session","state":"stalled"}"#).kind,
+            EventKind::SessionStalled
+        );
+        assert_eq!(
+            mk(r#"{"event":"session","state":"engine_error"}"#).kind,
+            EventKind::EngineError
+        );
         assert!(mk(r#"{"event":"session","state":"stalled"}"#).is_failover_hint());
         assert!(!mk(r#"{"event":"session","state":"finished"}"#).is_failover_hint());
         assert_eq!(

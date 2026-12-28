@@ -41,7 +41,13 @@ impl SeqTracker {
     /// Tracker for a flow whose next expected sequence is `start` (typically 0, or the
     /// value the peer resumed at after a reset).
     pub fn new(start: u32) -> SeqTracker {
-        SeqTracker { next: start, in_order: 0, duplicates: 0, stale: 0, gaps: 0 }
+        SeqTracker {
+            next: start,
+            in_order: 0,
+            duplicates: 0,
+            stale: 0,
+            gaps: 0,
+        }
     }
 
     /// The sequence the next in-order frame should carry.
@@ -119,7 +125,10 @@ mod tests {
         assert_eq!(t.observe(3), SeqOutcome::Duplicate);
         assert_eq!(t.observe(0), SeqOutcome::Duplicate);
         // ...but far-behind replays are stale, not duplicates
-        assert_eq!(t.observe(0u32.wrapping_sub(DUP_WINDOW as u32 + 1)), SeqOutcome::Stale);
+        assert_eq!(
+            t.observe(0u32.wrapping_sub(DUP_WINDOW as u32 + 1)),
+            SeqOutcome::Stale
+        );
         assert_eq!(t.expect(), 5); // state unchanged by drops
         assert_eq!(t.counts(), (5, 3, 1, 0));
     }

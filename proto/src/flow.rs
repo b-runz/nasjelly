@@ -46,7 +46,9 @@ pub enum StatError {
 impl std::fmt::Display for StatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StatError::BadLength(n) => write!(f, "STAT payload must be {STAT_PAYLOAD_LEN} bytes, got {n}"),
+            StatError::BadLength(n) => {
+                write!(f, "STAT payload must be {STAT_PAYLOAD_LEN} bytes, got {n}")
+            }
         }
     }
 }
@@ -127,7 +129,11 @@ impl CreditLedger {
 
     /// Counters for logging/tests: (stats applied, reserve attempts, reserves denied).
     pub fn counters(&self) -> (u64, u64, u64) {
-        (self.stats_applied, self.reserve_attempts, self.reserve_denied)
+        (
+            self.stats_applied,
+            self.reserve_attempts,
+            self.reserve_denied,
+        )
     }
 }
 
@@ -143,7 +149,9 @@ mod tests {
 
     #[test]
     fn stat_payload_roundtrips_and_validates_length() {
-        let s = StatPayload { free_input_bytes: 0xDEAD_BEEF };
+        let s = StatPayload {
+            free_input_bytes: 0xDEAD_BEEF,
+        };
         let enc = s.encode();
         assert_eq!(enc.len(), STAT_PAYLOAD_LEN);
         assert_eq!(enc, vec![0xDE, 0xAD, 0xBE, 0xEF]); // big-endian per §4.2 convention
@@ -152,7 +160,9 @@ mod tests {
         assert_eq!(StatPayload::decode(&[0; 3]), Err(StatError::BadLength(3)));
         assert_eq!(StatPayload::decode(&[0; 5]), Err(StatError::BadLength(5)));
         // extremes survive the round trip
-        let max = StatPayload { free_input_bytes: u32::MAX };
+        let max = StatPayload {
+            free_input_bytes: u32::MAX,
+        };
         assert_eq!(StatPayload::decode(&max.encode()).unwrap(), max);
     }
 
@@ -169,7 +179,9 @@ mod tests {
     #[test]
     fn reserve_is_atomic_and_exact_fit_works() {
         let mut l = CreditLedger::new();
-        l.apply_stat(&StatPayload { free_input_bytes: 1000 });
+        l.apply_stat(&StatPayload {
+            free_input_bytes: 1000,
+        });
         assert!(l.stat_seen());
         assert_eq!(l.available(), 1000);
         assert!(l.reserve(1000)); // exact fit
@@ -182,14 +194,20 @@ mod tests {
     #[test]
     fn stat_replaces_never_accumulates() {
         let mut l = CreditLedger::new();
-        l.apply_stat(&StatPayload { free_input_bytes: 500 });
+        l.apply_stat(&StatPayload {
+            free_input_bytes: 500,
+        });
         l.reserve(400);
         assert_eq!(l.available(), 100);
         // device reports 200 free *now*: authoritative replacement, not 100+200
-        l.apply_stat(&StatPayload { free_input_bytes: 200 });
+        l.apply_stat(&StatPayload {
+            free_input_bytes: 200,
+        });
         assert_eq!(l.available(), 200);
         // a later STAT reflecting consumption shrinks credit again
-        l.apply_stat(&StatPayload { free_input_bytes: 50 });
+        l.apply_stat(&StatPayload {
+            free_input_bytes: 50,
+        });
         assert_eq!(l.available(), 50);
         assert!(!l.reserve(51));
         assert!(l.reserve(50));
@@ -201,7 +219,9 @@ mod tests {
         assert!(l.stat_seen()); // seeded credit counts as known state
         assert!(l.reserve(4096));
         assert!(!l.reserve(1));
-        l.apply_stat(&StatPayload { free_input_bytes: 10 });
+        l.apply_stat(&StatPayload {
+            free_input_bytes: 10,
+        });
         assert!(l.reserve(10));
     }
 
@@ -212,7 +232,9 @@ mod tests {
         for i in 0..1000u32 {
             if i % 3 == 0 {
                 let v = (i as u64 * 7919) % 65_536;
-                l.apply_stat(&StatPayload { free_input_bytes: v as u32 });
+                l.apply_stat(&StatPayload {
+                    free_input_bytes: v as u32,
+                });
                 highest_seen = highest_seen.max(v);
             }
             let want = (i as u64 * 104_729) % 70_000;

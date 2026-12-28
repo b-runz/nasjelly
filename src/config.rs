@@ -83,7 +83,10 @@ impl UsbDevice {
     /// [`crate::usb_dev::target_list`]).
     pub fn targets(&self) -> Vec<crate::usb_dev::Target> {
         crate::usb_dev::target_list(
-            crate::usb_dev::Target { vid: self.vid, pid: self.pid },
+            crate::usb_dev::Target {
+                vid: self.vid,
+                pid: self.pid,
+            },
             &self.candidates,
         )
     }

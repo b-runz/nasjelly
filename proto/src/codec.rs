@@ -69,7 +69,9 @@ impl Encoder {
         ty: FrameType,
         payload: &[u8],
     ) -> io::Result<()> {
-        let bytes = self.push(ty, payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let bytes = self
+            .push(ty, payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         write_all(w, &bytes)
     }
 }
@@ -85,7 +87,12 @@ impl Default for Encoder {
 fn write_all<W: io::Write>(w: &mut W, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
         match w.write(buf)? {
-            0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "write returned Ok(0)")),
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write returned Ok(0)",
+                ));
+            }
             n => buf = &buf[n..],
         }
     }
@@ -119,7 +126,12 @@ pub struct FrameDecoder {
 
 impl FrameDecoder {
     pub fn new() -> FrameDecoder {
-        FrameDecoder { buf: Vec::new(), start: 0, stats: DecoderStats::default(), overflowed: false }
+        FrameDecoder {
+            buf: Vec::new(),
+            start: 0,
+            stats: DecoderStats::default(),
+            overflowed: false,
+        }
     }
 
     /// Append bytes received from the transport. Cheap; does not parse.
@@ -171,7 +183,12 @@ impl FrameDecoder {
                     match FrameType::from_u8(ty_raw) {
                         Some(ty) => {
                             self.stats.frames += 1;
-                            return Ok(Some(Frame { ty, flags, seq, payload }));
+                            return Ok(Some(Frame {
+                                ty,
+                                flags,
+                                seq,
+                                payload,
+                            }));
                         }
                         None => {
                             // Well-framed but not in the frozen v1 type set: skip by
@@ -251,10 +268,13 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{VERSION, MAX_PAYLOAD};
+    use crate::frame::{MAX_PAYLOAD, VERSION};
 
     /// Writer that accepts at most `chunk` bytes per call, to exercise short-write loops.
-    struct ChunkWriter { chunk: usize, out: Vec<u8> }
+    struct ChunkWriter {
+        chunk: usize,
+        out: Vec<u8>,
+    }
 
     impl io::Write for ChunkWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -272,7 +292,10 @@ mod tests {
 
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0 >> 11
         }
         fn below(&mut self, n: u64) -> u64 {
@@ -296,12 +319,19 @@ mod tests {
     fn write_to_survives_short_writes() {
         let mut enc = Encoder::new();
         // accepts at most 3 bytes per call: forces the write loop to iterate
-        let mut w = ChunkWriter { chunk: 3, out: Vec::new() };
-        enc.write_to(&mut w, FrameType::DataOut, &[0u8; 100]).unwrap();
+        let mut w = ChunkWriter {
+            chunk: 3,
+            out: Vec::new(),
+        };
+        enc.write_to(&mut w, FrameType::DataOut, &[0u8; 100])
+            .unwrap();
         assert_eq!(w.out.len(), HEADER_LEN + 100);
         assert_eq!(&w.out[HEADER_LEN..], &[0u8; 100][..]);
         // a writer that accepts nothing must surface WriteZero, not spin forever
-        let mut w0 = ChunkWriter { chunk: 0, out: Vec::new() };
+        let mut w0 = ChunkWriter {
+            chunk: 0,
+            out: Vec::new(),
+        };
         assert!(enc.write_to(&mut w0, FrameType::Flush, b"").is_err());
     }
 
@@ -391,9 +421,11 @@ mod tests {
         wire.extend_from_slice(&MAGIC);
         wire.push(VERSION);
         wire.push(0xFE);
-        wire.extend_from_slice(&[0, 0, // flags
+        wire.extend_from_slice(&[
+            0, 0, // flags
             0, 0, 0, 7, // seq
-            0, 0, 0, 3]); // len
+            0, 0, 0, 3,
+        ]); // len
         wire.extend_from_slice(b"abc");
         let mut enc = Encoder::new();
         wire.extend_from_slice(&enc.push(FrameType::Eod, b"").unwrap());
@@ -448,7 +480,10 @@ mod tests {
         assert_eq!(dec.buffered(), 0);
         let mut enc = Encoder::new();
         dec.feed(&enc.push(FrameType::Eod, b"").unwrap());
-        assert_eq!(dec.next_frame().unwrap().map(|f| f.ty), Some(FrameType::Eod));
+        assert_eq!(
+            dec.next_frame().unwrap().map(|f| f.ty),
+            Some(FrameType::Eod)
+        );
     }
 
     fn pick_type(rng: &mut Lcg) -> FrameType {

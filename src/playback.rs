@@ -75,7 +75,11 @@ pub fn container_names(path: &Path) -> Vec<&'static str> {
 
 /// The container value reported to the Roku (it echoes it back on the stream URL).
 pub fn primary_container(path: &Path) -> String {
-    container_names(path).first().copied().unwrap_or("mkv").to_string()
+    container_names(path)
+        .first()
+        .copied()
+        .unwrap_or("mkv")
+        .to_string()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,9 +93,14 @@ pub enum AudioOut {
 pub enum Decision {
     DirectPlay,
     /// Remux into HLS/TS, copying video. `audio` says what happens to the chosen audio track.
-    Remux { audio: Option<AudioOut>, reasons: Vec<&'static str> },
+    Remux {
+        audio: Option<AudioOut>,
+        reasons: Vec<&'static str>,
+    },
     /// Would need video re-encoding, which this server never does.
-    Unplayable { reasons: Vec<&'static str> },
+    Unplayable {
+        reasons: Vec<&'static str>,
+    },
 }
 
 pub fn decide(
@@ -102,14 +111,21 @@ pub fn decide(
 ) -> Decision {
     let containers = container_names(path);
     let Some(video) = info.video() else {
-        return Decision::Unplayable { reasons: vec!["VideoCodecNotSupported"] };
+        return Decision::Unplayable {
+            reasons: vec!["VideoCodecNotSupported"],
+        };
     };
 
     let mut reasons = Vec::new();
     let video_profiles: Vec<&DirectPlayProfile> = profile
         .direct_play_profiles
         .iter()
-        .filter(|p| p.kind.as_deref().map(|k| k.eq_ignore_ascii_case("video")).unwrap_or(true))
+        .filter(|p| {
+            p.kind
+                .as_deref()
+                .map(|k| k.eq_ignore_ascii_case("video"))
+                .unwrap_or(true)
+        })
         .collect();
     let container_ok: Vec<&&DirectPlayProfile> = video_profiles
         .iter()
@@ -125,9 +141,11 @@ pub fn decide(
     if !container_ok.is_empty() && video_ok.is_empty() {
         reasons.push("VideoCodecNotSupported");
     }
-    let audio_ok = video_ok
-        .iter()
-        .any(|p| audio.map(|a| list_allows(&p.audio_codec, &a.codec)).unwrap_or(true));
+    let audio_ok = video_ok.iter().any(|p| {
+        audio
+            .map(|a| list_allows(&p.audio_codec, &a.codec))
+            .unwrap_or(true)
+    });
     if !video_ok.is_empty() && !audio_ok {
         reasons.push("AudioCodecNotSupported");
     }
@@ -137,9 +155,18 @@ pub fn decide(
 
     // Remux: the HLS/TS profile must accept the video codec as-is.
     let ts = profile.transcoding_profiles.iter().find(|p| {
-        p.kind.as_deref().map(|k| k.eq_ignore_ascii_case("video")).unwrap_or(true)
-            && p.protocol.as_deref().map(|x| x.eq_ignore_ascii_case("hls")).unwrap_or(false)
-            && p.container.as_deref().map(|c| c.eq_ignore_ascii_case("ts")).unwrap_or(false)
+        p.kind
+            .as_deref()
+            .map(|k| k.eq_ignore_ascii_case("video"))
+            .unwrap_or(true)
+            && p.protocol
+                .as_deref()
+                .map(|x| x.eq_ignore_ascii_case("hls"))
+                .unwrap_or(false)
+            && p.container
+                .as_deref()
+                .map(|c| c.eq_ignore_ascii_case("ts"))
+                .unwrap_or(false)
     });
     let ts_video_ok = match ts {
         Some(p) => list_contains(&p.video_codec, &video.codec),
@@ -164,12 +191,17 @@ pub fn decide(
             AudioOut::Copy
         } else if list_contains(&accepted, "ac3") && max_channels > 2 && src_channels > 2 {
             // ac3_fixed is integer-only, which matters on CPUs without an FPU
-            AudioOut::Ac3 { channels: src_channels.min(max_channels).min(6) }
+            AudioOut::Ac3 {
+                channels: src_channels.min(max_channels).min(6),
+            }
         } else {
             AudioOut::Aac { channels: 2 }
         }
     });
-    Decision::Remux { audio: audio_out, reasons }
+    Decision::Remux {
+        audio: audio_out,
+        reasons,
+    }
 }
 
 #[cfg(test)]
@@ -243,7 +275,13 @@ mod tests {
     fn stereo_dts_goes_to_aac() {
         let i = info("h264", "dts", 2);
         let d = decide(Path::new("a.mkv"), &i, i.audio().next(), &roku_profile());
-        assert!(matches!(d, Decision::Remux { audio: Some(AudioOut::Aac { channels: 2 }), .. }));
+        assert!(matches!(
+            d,
+            Decision::Remux {
+                audio: Some(AudioOut::Aac { channels: 2 }),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -252,7 +290,10 @@ mod tests {
         let d = decide(Path::new("a.avi"), &i, i.audio().next(), &roku_profile());
         assert_eq!(
             d,
-            Decision::Remux { audio: Some(AudioOut::Copy), reasons: vec!["ContainerNotSupported"] }
+            Decision::Remux {
+                audio: Some(AudioOut::Copy),
+                reasons: vec!["ContainerNotSupported"]
+            }
         );
     }
 
@@ -269,6 +310,12 @@ mod tests {
         p.direct_play_profiles.clear();
         let i = info("h264", "aac", 2);
         let d = decide(Path::new("a.mkv"), &i, i.audio().next(), &p);
-        assert!(matches!(d, Decision::Remux { audio: Some(AudioOut::Copy), .. }));
+        assert!(matches!(
+            d,
+            Decision::Remux {
+                audio: Some(AudioOut::Copy),
+                ..
+            }
+        ));
     }
 }

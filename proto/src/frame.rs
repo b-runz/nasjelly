@@ -128,7 +128,12 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(ty: FrameType, seq: u32, payload: impl Into<Bytes>) -> Frame {
-        Frame { ty, flags: 0, seq, payload: payload.into() }
+        Frame {
+            ty,
+            flags: 0,
+            seq,
+            payload: payload.into(),
+        }
     }
 
     pub fn payload_len(&self) -> usize {
@@ -139,7 +144,12 @@ impl Frame {
 /// Serialise a complete frame. Returns [`FrameError::PayloadTooLarge`] /
 /// [`FrameError::NonzeroFlags`] instead of panicking, so senders get the same
 /// defensive guarantees as receivers.
-pub fn frame_bytes(ty: FrameType, flags: u16, seq: u32, payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+pub fn frame_bytes(
+    ty: FrameType,
+    flags: u16,
+    seq: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, FrameError> {
     if flags != 0 {
         return Err(FrameError::NonzeroFlags(flags));
     }
@@ -234,7 +244,10 @@ mod tests {
         // u32::MAX claimed length is rejected by the header check itself
         let mut bogus = frame_bytes(FrameType::DataIn, 0, 0, &[]).unwrap();
         bogus[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(parse_header(&bogus), Err(FrameError::PayloadTooLarge(u32::MAX)));
+        assert_eq!(
+            parse_header(&bogus),
+            Err(FrameError::PayloadTooLarge(u32::MAX))
+        );
     }
 
     #[test]
@@ -247,7 +260,10 @@ mod tests {
         // version
         let mut bad = good.clone();
         bad[2] = VERSION + 1;
-        assert_eq!(parse_header(&bad), Err(FrameError::UnsupportedVersion(VERSION + 1)));
+        assert_eq!(
+            parse_header(&bad),
+            Err(FrameError::UnsupportedVersion(VERSION + 1))
+        );
         // reserved flags
         let mut bad = good.clone();
         bad[4] = 0x01;
@@ -259,7 +275,10 @@ mod tests {
         assert_eq!(ty_raw, 0x7F);
         assert_eq!(FrameType::from_u8(0x7F), None);
         // and frame_bytes refuses to build them either
-        assert_eq!(frame_bytes(FrameType::DataIn, 1, 0, b""), Err(FrameError::NonzeroFlags(1)));
+        assert_eq!(
+            frame_bytes(FrameType::DataIn, 1, 0, b""),
+            Err(FrameError::NonzeroFlags(1))
+        );
     }
 
     #[test]

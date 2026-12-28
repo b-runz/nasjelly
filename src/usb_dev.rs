@@ -129,7 +129,10 @@ pub fn parse_target(spec: &str) -> Option<Target> {
             s.parse::<u16>().ok()
         }
     };
-    Some(Target { vid: parse(v)?, pid: parse(p)? })
+    Some(Target {
+        vid: parse(v)?,
+        pid: parse(p)?,
+    })
 }
 
 /// Ordered discovery list: the primary `vid`/`pid` first, then every parseable
@@ -141,7 +144,9 @@ pub fn target_list(primary: Target, candidates: &[String]) -> Vec<Target> {
         match parse_target(c) {
             Some(t) if !list.contains(&t) => list.push(t),
             Some(_) => {} // duplicate: already listed
-            None => eprintln!("warning: ignoring malformed [usb_device] candidate {c:?} (want \"VID:PID\")"),
+            None => eprintln!(
+                "warning: ignoring malformed [usb_device] candidate {c:?} (want \"VID:PID\")"
+            ),
         }
     }
     list
@@ -165,7 +170,10 @@ impl std::fmt::Display for TransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TransportError::DeviceNotFound { vid, pid } => {
-                write!(f, "no USB appliance with VID {vid:#06x} / PID {pid:#06x} attached")
+                write!(
+                    f,
+                    "no USB appliance with VID {vid:#06x} / PID {pid:#06x} attached"
+                )
             }
             TransportError::Io(m) => write!(f, "USB I/O error: {m}"),
             TransportError::Protocol(m) => write!(f, "protocol error: {m}"),
@@ -221,7 +229,11 @@ pub struct OpenReq<'a> {
 
 impl<'a> OpenReq<'a> {
     pub fn new(path: &'a str, profile: &'a CodecProfile) -> OpenReq<'a> {
-        OpenReq { cmd: "open", path, profile }
+        OpenReq {
+            cmd: "open",
+            path,
+            profile,
+        }
     }
 }
 
@@ -329,8 +341,8 @@ impl Appliance {
     /// blocking thread because libusb work is synchronous (§5, §9 "libusb async").
     pub async fn connect_with(
         opener: impl FnOnce() -> Result<(Box<dyn WritePipe>, Box<dyn ReadPipe>), TransportError>
-                + Send
-                + 'static,
+        + Send
+        + 'static,
         params: TransferParams,
     ) -> Result<Appliance, TransportError> {
         let (w, r) = tokio::task::spawn_blocking(opener)
@@ -353,7 +365,10 @@ impl Appliance {
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
         let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<InEvent>();
         let credit = Arc::new(Mutex::new(CreditLedger::new()));
-        let sinks = Arc::new(Mutex::new(Sinks { data: None, ctrl: Vec::new() }));
+        let sinks = Arc::new(Mutex::new(Sinks {
+            data: None,
+            ctrl: Vec::new(),
+        }));
 
         spawn_writer_thread(write, out_rx, Arc::clone(&shared), ev_tx.clone());
         spawn_reader_thread(
@@ -460,11 +475,10 @@ impl Appliance {
                 }
             }
         };
-        let ack: CtrlAck = serde_json::from_slice(&ack)
-            .map_err(|e| {
-                self.abort_open();
-                TransportError::Protocol(format!("malformed CTRL_RESP: {e}"))
-            })?;
+        let ack: CtrlAck = serde_json::from_slice(&ack).map_err(|e| {
+            self.abort_open();
+            TransportError::Protocol(format!("malformed CTRL_RESP: {e}"))
+        })?;
         if !ack.ok {
             self.abort_open();
             return Err(TransportError::Protocol(
@@ -621,7 +635,9 @@ impl Appliance {
             enc.push(FrameType::CtrlReq, payload)
                 .map_err(|e| TransportError::Protocol(format!("cannot encode CTRL_REQ: {e}")))?
         };
-        self.out_tx.send(frame).map_err(|_| TransportError::Disconnected)
+        self.out_tx
+            .send(frame)
+            .map_err(|_| TransportError::Disconnected)
     }
 
     /// Send a CTRL_REQ and collect exactly one CTRL_RESP (skipping EVENTs) within
@@ -738,8 +754,7 @@ impl Session {
             self.acquire_credit(piece.len() as u64).await?;
             let frame = {
                 let mut enc = lock(&self.enc);
-                enc
-                    .push(FrameType::DataIn, piece)
+                enc.push(FrameType::DataIn, piece)
                     .map_err(|e| TransportError::Protocol(format!("cannot encode DATA_IN: {e}")))?
             };
             self.pending.extend_from_slice(&frame);
@@ -768,8 +783,7 @@ impl Session {
             self.finished = true;
             let eod = {
                 let mut enc = lock(&self.enc);
-                enc
-                    .push(FrameType::Eod, b"")
+                enc.push(FrameType::Eod, b"")
                     .map_err(|e| TransportError::Protocol(format!("cannot encode EOD: {e}")))?
             };
             self.pending.extend_from_slice(&eod);
@@ -845,8 +859,7 @@ impl Session {
         }
         let frame = {
             let mut enc = lock(&self.enc);
-            enc
-                .push(FrameType::Seek, &crate::usb_ctrl::seek_payload(byte_offset))
+            enc.push(FrameType::Seek, &crate::usb_ctrl::seek_payload(byte_offset))
                 .map_err(|e| TransportError::Protocol(format!("cannot encode SEEK: {e}")))?
         };
         self.pending.extend_from_slice(&frame);
@@ -864,7 +877,7 @@ impl Session {
                     return Some(SessionEvent::parse(&bytes).unwrap_or(SessionEvent {
                         kind: crate::usb_ctrl::EventKind::Other("unparseable".into()),
                         raw: bytes,
-                    }))
+                    }));
                 }
                 Ok(SinkMsg::Resp(_)) => continue, // responses belong to request waiters
                 Err(_) => return None,
@@ -896,7 +909,9 @@ impl Session {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.pending);
-        self.out_tx.send(batch).map_err(|_| TransportError::Disconnected)
+        self.out_tx
+            .send(batch)
+            .map_err(|_| TransportError::Disconnected)
     }
 
     /// Queue FLUSH + CTRL `close` (best effort, no await) and mark the session
@@ -942,7 +957,9 @@ impl Drop for Session {
 
 /// Split `data` into slices of at most `max` bytes (last one may be shorter).
 fn chunk_chunks(data: &[u8], max: usize) -> impl Iterator<Item = &[u8]> {
-    (0..data.len()).step_by(max).map(move |i| &data[i..data.len().min(i + max)])
+    (0..data.len())
+        .step_by(max)
+        .map(move |i| &data[i..data.len().min(i + max)])
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,7 +1244,10 @@ fn scan_bus(
     let ctx = rusb::Context::new().map_err(io_err)?;
     let list = ctx.devices().map_err(io_err)?;
     let Some(primary) = targets.first() else {
-        return Err(TransportError::DeviceNotFound { vid: DEFAULT_VID, pid: DEFAULT_PID });
+        return Err(TransportError::DeviceNotFound {
+            vid: DEFAULT_VID,
+            pid: DEFAULT_PID,
+        });
     };
 
     // Collect (priority, target, device) for every VID/PID match, then apply the
@@ -1236,19 +1256,27 @@ fn scan_bus(
     // not blind discovery of the real appliance.
     let mut matched: Vec<Matched> = Vec::new();
     for dev in list.iter() {
-        let Ok(desc) = dev.device_descriptor() else { continue };
-        if let Some(t) = targets.iter().find(|t| t.vid == desc.vendor_id() && t.pid == desc.product_id()) {
+        let Ok(desc) = dev.device_descriptor() else {
+            continue;
+        };
+        if let Some(t) = targets
+            .iter()
+            .find(|t| t.vid == desc.vendor_id() && t.pid == desc.product_id())
+        {
             let idx = targets.iter().position(|x| x == t).unwrap_or(usize::MAX);
             matched.push((idx, *t, dev));
         }
     }
     if matched.is_empty() {
-        return Err(TransportError::DeviceNotFound { vid: primary.vid, pid: primary.pid });
+        return Err(TransportError::DeviceNotFound {
+            vid: primary.vid,
+            pid: primary.pid,
+        });
     }
-    let passes_filter = |m: &Matched| {
-        !require_vendor_class || has_vendor_interface(&m.2)
-    };
-    let mut keep: Vec<usize> = (0..matched.len()).filter(|&i| passes_filter(&matched[i])).collect();
+    let passes_filter = |m: &Matched| !require_vendor_class || has_vendor_interface(&m.2);
+    let mut keep: Vec<usize> = (0..matched.len())
+        .filter(|&i| passes_filter(&matched[i]))
+        .collect();
     if keep.is_empty() {
         let names: Vec<String> = matched.iter().map(|m| describe(&m.2)).collect();
         eprintln!(
@@ -1292,7 +1320,12 @@ fn has_vendor_interface(dev: &rusb::Device<rusb::Context>) -> bool {
 
 #[cfg(feature = "usb")]
 fn describe(dev: &rusb::Device<rusb::Context>) -> String {
-    format!("{} on bus {} addr {}", dev_vid_pid(dev), dev.bus_number(), dev.address())
+    format!(
+        "{} on bus {} addr {}",
+        dev_vid_pid(dev),
+        dev.bus_number(),
+        dev.address()
+    )
 }
 
 #[cfg(feature = "usb")]
@@ -1318,14 +1351,24 @@ pub async fn connect_targets(
             #[cfg(feature = "usb")]
             {
                 let (dev, target) = scan_bus(&targets, require_vendor_class)?;
-                eprintln!("usb appliance connected: {} ({})", target.spec(), describe(&dev));
+                eprintln!(
+                    "usb appliance connected: {} ({})",
+                    target.spec(),
+                    describe(&dev)
+                );
                 return open_appliance_io(dev);
             }
             #[cfg(not(feature = "usb"))]
             {
-                let p = targets.first().copied().unwrap_or(Target { vid: DEFAULT_VID, pid: DEFAULT_PID });
+                let p = targets.first().copied().unwrap_or(Target {
+                    vid: DEFAULT_VID,
+                    pid: DEFAULT_PID,
+                });
                 let _ = require_vendor_class;
-                Err(TransportError::DeviceNotFound { vid: p.vid, pid: p.pid })
+                Err(TransportError::DeviceNotFound {
+                    vid: p.vid,
+                    pid: p.pid,
+                })
             }
         },
         params,
@@ -1339,7 +1382,10 @@ fn open_appliance_io(
 ) -> Result<(Box<dyn WritePipe>, Box<dyn ReadPipe>), TransportError> {
     let handle = Arc::new(device.open().map_err(io_err)?);
     // Select the gadget's configuration (single-config composites: config 1).
-    let cfg_num = device.active_config_descriptor().map(|c| c.number()).unwrap_or(1);
+    let cfg_num = device
+        .active_config_descriptor()
+        .map(|c| c.number())
+        .unwrap_or(1);
     handle.set_active_configuration(cfg_num).map_err(io_err)?;
 
     // Pick OUR function's interface (H3a composite hardening): the gadget bundles
@@ -1370,7 +1416,10 @@ fn open_appliance_io(
             candidates.push((vendor, iface.number(), o, i));
         }
     }
-    let chosen = candidates.iter().find(|c| c.0).or_else(|| candidates.first());
+    let chosen = candidates
+        .iter()
+        .find(|c| c.0)
+        .or_else(|| candidates.first());
     let Some((vendor, iface_num, out_ep, in_ep)) = chosen.copied() else {
         return Err(TransportError::Protocol(
             "gadget exposes no bulk OUT+IN endpoint pair (is the f_fs function bound?)".into(),
@@ -1389,7 +1438,10 @@ fn open_appliance_io(
     handle.claim_interface(iface_num).map_err(io_err)?;
 
     Ok((
-        Box::new(LibusbWrite { handle: Arc::clone(&handle), out_ep }),
+        Box::new(LibusbWrite {
+            handle: Arc::clone(&handle),
+            out_ep,
+        }),
         Box::new(LibusbRead { handle, in_ep }),
     ))
 }
@@ -1405,7 +1457,10 @@ impl WritePipe for LibusbWrite {
     fn write_bulk(&mut self, data: &[u8]) -> Result<(), TransportError> {
         let mut rest = data;
         while !rest.is_empty() {
-            match self.handle.write_bulk(self.out_ep, rest, Duration::from_secs(5)) {
+            match self
+                .handle
+                .write_bulk(self.out_ep, rest, Duration::from_secs(5))
+            {
                 Ok(0) => {
                     let _ = self.handle.clear_halt(self.out_ep);
                     return Err(TransportError::Io("bulk OUT wrote 0 bytes".into()));
@@ -1500,7 +1555,11 @@ impl IdentForwarder {
     /// cheap identity and forward it; consumers re-enumerate to act on it.
     fn forward(&self, device: rusb::Device<rusb::Context>) {
         if let Ok(desc) = device.device_descriptor() {
-            if !self.targets.iter().any(|t| t.vid == desc.vendor_id() && t.pid == desc.product_id()) {
+            if !self
+                .targets
+                .iter()
+                .any(|t| t.vid == desc.vendor_id() && t.pid == desc.product_id())
+            {
                 return; // not an appliance candidate: ignore silently
             }
             let _ = self.tx.send(DeviceIdent {
@@ -1520,7 +1579,13 @@ impl IdentForwarder {
 #[cfg(feature = "usb")]
 pub fn spawn_hotplug_monitor(
     targets: &[Target],
-) -> Result<(HotplugMonitor, tokio::sync::mpsc::UnboundedReceiver<DeviceIdent>), TransportError> {
+) -> Result<
+    (
+        HotplugMonitor,
+        tokio::sync::mpsc::UnboundedReceiver<DeviceIdent>,
+    ),
+    TransportError,
+> {
     use rusb::UsbContext as _;
     let ctx = rusb::Context::new().map_err(io_err)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DeviceIdent>();
@@ -1529,7 +1594,10 @@ pub fn spawn_hotplug_monitor(
     let registration = builder
         .register(
             &ctx,
-            Box::new(IdentForwarder { tx: tx.clone(), targets: targets.to_vec() }),
+            Box::new(IdentForwarder {
+                tx: tx.clone(),
+                targets: targets.to_vec(),
+            }),
         )
         .map_err(io_err)?;
     let shutdown = Arc::new(AtomicBool::new(false));

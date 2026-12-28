@@ -71,8 +71,12 @@ fn children(mut buf: &[u8]) -> Vec<(u32, &[u8])> {
     let mut out = Vec::new();
     while !buf.is_empty() {
         let mut cur = io::Cursor::new(buf);
-        let Ok((id, _)) = read_id(&mut cur) else { break };
-        let Ok((Some(size), _)) = read_size(&mut cur) else { break };
+        let Ok((id, _)) = read_id(&mut cur) else {
+            break;
+        };
+        let Ok((Some(size), _)) = read_size(&mut cur) else {
+            break;
+        };
         let start = cur.position() as usize;
         let end = start.saturating_add(size as usize);
         if end > buf.len() {
@@ -108,7 +112,9 @@ pub fn keyframes(path: &Path) -> io::Result<Option<Vec<f64>>> {
     if id != ID_EBML {
         return Ok(None);
     }
-    let (Some(size), _) = read_size(&mut f)? else { return Ok(None) };
+    let (Some(size), _) = read_size(&mut f)? else {
+        return Ok(None);
+    };
     f.seek(SeekFrom::Current(size as i64))?;
 
     let (id, _) = read_id(&mut f)?;
@@ -117,7 +123,10 @@ pub fn keyframes(path: &Path) -> io::Result<Option<Vec<f64>>> {
     }
     let (seg_size, _) = read_size(&mut f)?;
     let seg_start = f.stream_position()?;
-    let seg_end = seg_size.map(|s| seg_start + s).unwrap_or(file_len).min(file_len);
+    let seg_end = seg_size
+        .map(|s| seg_start + s)
+        .unwrap_or(file_len)
+        .min(file_len);
 
     let mut scale: u64 = 1_000_000;
     let mut video_track: Option<u64> = None;
@@ -191,10 +200,14 @@ pub fn keyframes(path: &Path) -> io::Result<Option<Vec<f64>>> {
         pos = data + size;
     }
 
-    let Some(cues_pos) = cues_pos else { return Ok(None) };
+    let Some(cues_pos) = cues_pos else {
+        return Ok(None);
+    };
     f.seek(SeekFrom::Start(cues_pos))?;
     let (id, id_len) = read_id(&mut f)?;
-    let (Some(size), size_len) = read_size(&mut f)? else { return Ok(None) };
+    let (Some(size), size_len) = read_size(&mut f)? else {
+        return Ok(None);
+    };
     if id != ID_CUES {
         return Ok(None);
     }
@@ -259,9 +272,29 @@ mod tests {
     fn reads_cues_from_ffmpeg_mkv() {
         let p = std::env::temp_dir().join(format!("nasjelly-cues-{}.mkv", std::process::id()));
         let status = Command::new("ffmpeg")
-            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=10",
-                   "-f", "lavfi", "-i", "sine=duration=10",
-                   "-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-c:a", "aac"])
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=10",
+                "-c:v",
+                "libx264",
+                "-g",
+                "50",
+                "-keyint_min",
+                "50",
+                "-sc_threshold",
+                "0",
+                "-c:a",
+                "aac",
+            ])
             .arg(&p)
             .status();
         let Ok(status) = status else { return };

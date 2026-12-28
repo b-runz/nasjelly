@@ -59,7 +59,10 @@ impl Library {
                 path: f.path.clone(),
             })
             .collect();
-        let known = roots.iter().map(|r| (r.id.clone(), r.path.clone())).collect();
+        let known = roots
+            .iter()
+            .map(|r| (r.id.clone(), r.path.clone()))
+            .collect();
         Library {
             roots,
             known: RwLock::new(known),
@@ -109,7 +112,9 @@ impl Library {
             }
             let path = de.path();
             // follow symlinks
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
             let is_dir = meta.is_dir();
             if !is_dir && !(meta.is_file() && is_video(&path)) {
                 continue;
@@ -133,7 +138,10 @@ impl Library {
 
 /// Display name for a file: the file name without the extension.
 pub fn display_name(path: &Path, is_dir: bool) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if is_dir {
         return name;
     }
@@ -153,8 +161,13 @@ pub struct ExternalSub {
 /// .srt files belonging to a video: `<stem>*.srt` next to it, and anything under a
 /// `Subs`/`Subtitles` folder beside it (including `Subs/<stem>/`), as release folders do.
 pub fn external_subs(video: &Path) -> Vec<ExternalSub> {
-    let Some(dir) = video.parent() else { return vec![] };
-    let stem = video.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let Some(dir) = video.parent() else {
+        return vec![];
+    };
+    let stem = video
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     let mut found = Vec::new();
 
     let srt_files = |d: &Path| -> Vec<PathBuf> {
@@ -165,7 +178,10 @@ pub fn external_subs(video: &Path) -> Vec<ExternalSub> {
             .map(|e| e.path())
             .filter(|p| {
                 p.is_file()
-                    && p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")) == Some(true)
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("srt"))
+                        == Some(true)
             })
             .collect();
         v.sort();
@@ -173,9 +189,14 @@ pub fn external_subs(video: &Path) -> Vec<ExternalSub> {
     };
 
     for p in srt_files(dir) {
-        let fstem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let fstem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
         if fstem.starts_with(&stem) {
-            let rest = fstem[stem.len()..].trim_start_matches(['.', '_', '-', ' ']).to_string();
+            let rest = fstem[stem.len()..]
+                .trim_start_matches(['.', '_', '-', ' '])
+                .to_string();
             found.push(make_sub(p, &rest));
         }
     }
@@ -189,13 +210,19 @@ pub fn external_subs(video: &Path) -> Vec<ExternalSub> {
     }
     for sd in sub_dirs {
         for p in srt_files(&sd) {
-            let fstem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let fstem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             found.push(make_sub(p, &fstem));
         }
         for de in std::fs::read_dir(&sd).into_iter().flatten().flatten() {
             if de.path().is_dir() && de.file_name().to_string_lossy().to_lowercase() == stem {
                 for p in srt_files(&de.path()) {
-                    let fstem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let fstem = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     found.push(make_sub(p, &fstem));
                 }
             }
@@ -211,7 +238,11 @@ fn make_sub(path: PathBuf, hint: &str) -> ExternalSub {
     } else {
         hint.to_string()
     };
-    ExternalSub { path, language, title }
+    ExternalSub {
+        path,
+        language,
+        title,
+    }
 }
 
 /// Map a hint like "en", "eng.forced" or "2_English" to an ISO 639-2 code.
@@ -255,7 +286,10 @@ mod tests {
     fn ids_are_32_hex() {
         let id = path_id(Path::new("/share/Downloads/a.mkv"));
         assert_eq!(id.len(), 32);
-        assert!(id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            id.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
     }
 
     #[test]
@@ -266,13 +300,24 @@ mod tests {
         fs::write(d.join("movie.MKV"), b"x").unwrap();
         fs::write(d.join("movie.nfo"), b"x").unwrap();
         fs::write(d.join(".hidden.mkv"), b"x").unwrap();
-        let lib = Library::new(&[Folder { name: "D".into(), path: d.clone() }]);
-        let mut names: Vec<String> = lib.list_dir(&d).unwrap().into_iter().map(|e| display_name(&e.path, true)).collect();
+        let lib = Library::new(&[Folder {
+            name: "D".into(),
+            path: d.clone(),
+        }]);
+        let mut names: Vec<String> = lib
+            .list_dir(&d)
+            .unwrap()
+            .into_iter()
+            .map(|e| display_name(&e.path, true))
+            .collect();
         names.sort();
         assert_eq!(names, vec!["Show", "movie.MKV"]);
 
         // a fresh library (as after restart) finds nested ids by walking
-        let lib2 = Library::new(&[Folder { name: "D".into(), path: d.clone() }]);
+        let lib2 = Library::new(&[Folder {
+            name: "D".into(),
+            path: d.clone(),
+        }]);
         let ep = d.join("Show/ep1.mkv");
         assert_eq!(lib2.resolve(&path_id(&ep)), Some(ep));
         assert_eq!(lib2.resolve(&lib2.roots[0].id), Some(d.clone()));

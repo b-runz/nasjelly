@@ -12,7 +12,9 @@ fn test_content(n: usize) -> Vec<u8> {
     let mut s = 0x1234_5678_ABCD_9EF1u64;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 33) as u8
         })
         .collect()
@@ -72,11 +74,11 @@ struct FakeState {
     sizes: Mutex<Vec<usize>>,
     ctrl_reqs: Mutex<Vec<Vec<u8>>>,
     /// H3a fake-daemon extensions:
-    closed: AtomicBool,          // saw CTRL close
-    busy: AtomicBool,            // refuse open with {"ok":false,"error":"busy"}
-    reject_caps: AtomicBool,     // answer caps with an error instead of the report
-    emit_caps_event: AtomicBool, // push a capabilities EVENT at startup
-    seeks: Mutex<Vec<u64>>,      // SEEK frame payloads seen
+    closed: AtomicBool, // saw CTRL close
+    busy: AtomicBool,              // refuse open with {"ok":false,"error":"busy"}
+    reject_caps: AtomicBool,       // answer caps with an error instead of the report
+    emit_caps_event: AtomicBool,   // push a capabilities EVENT at startup
+    seeks: Mutex<Vec<u64>>,        // SEEK frame payloads seen
     ctrl_cmds: Mutex<Vec<String>>, // every CTRL_REQ `cmd` value, in order
 }
 
@@ -255,7 +257,9 @@ struct FakeRead(mpsc::Receiver<Vec<u8>>);
 
 impl WritePipe for FakeWrite {
     fn write_bulk(&mut self, data: &[u8]) -> Result<(), TransportError> {
-        self.0.send(data.to_vec()).map_err(|_| TransportError::Disconnected)
+        self.0
+            .send(data.to_vec())
+            .map_err(|_| TransportError::Disconnected)
     }
 }
 
@@ -263,7 +267,10 @@ impl ReadPipe for FakeRead {
     fn read_bulk(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, TransportError> {
         match self.0.recv_timeout(timeout) {
             Ok(chunk) => {
-                assert!(chunk.len() <= buf.len(), "fake sent more than one buffer's worth");
+                assert!(
+                    chunk.len() <= buf.len(),
+                    "fake sent more than one buffer's worth"
+                );
                 buf[..chunk.len()].copy_from_slice(&chunk);
                 Ok(chunk.len())
             }
@@ -306,7 +313,10 @@ fn hevc_profile() -> CodecProfile {
 #[tokio::test]
 async fn open_source_sends_a_well_formed_ctrl_request() {
     let (app, state) = loopback(256 * 1024);
-    let session = app.open_source("/share/Download/Contact.mkv", &hevc_profile()).await.unwrap();
+    let session = app
+        .open_source("/share/Download/Contact.mkv", &hevc_profile())
+        .await
+        .unwrap();
     drop(session);
     let reqs = state.ctrl_reqs.lock().unwrap();
     assert_eq!(reqs.len(), 1);
@@ -323,7 +333,10 @@ async fn write_chunking_credit_and_echo_roundtrip() {
     let (app, state) = loopback(1024 * 1024);
     state.echo.store(true, AtomicOrdering::Relaxed);
     state.exit_on_eod.store(true, AtomicOrdering::Relaxed);
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
 
     let content = test_content(300_000);
     // three writes; each splits into ≤64 KiB DATA_IN frames internally
@@ -347,11 +360,16 @@ async fn write_chunking_credit_and_echo_roundtrip() {
 
     // finish: EOD flushes, device replies EOD, stream ends
     session.finish().await.unwrap();
-    let rest = tokio::time::timeout(Duration::from_secs(5), os.recv()).await.unwrap();
+    let rest = tokio::time::timeout(Duration::from_secs(5), os.recv())
+        .await
+        .unwrap();
     assert!(rest.is_none(), "stream must end after device EOD");
 
     // device-side accounting
-    assert_eq!(state.total_data_in.load(AtomicOrdering::Relaxed), content.len());
+    assert_eq!(
+        state.total_data_in.load(AtomicOrdering::Relaxed),
+        content.len()
+    );
     assert_eq!(state.eods_seen.load(AtomicOrdering::Relaxed), 1);
     assert!(!state.overrun.load(AtomicOrdering::Relaxed));
     let sizes = state.sizes.lock().unwrap();
@@ -370,7 +388,10 @@ async fn credit_starvation_blocks_then_recovers() {
     let (app, state) = loopback(64 * 1024);
     state.echo.store(true, AtomicOrdering::Relaxed);
     state.stall.store(true, AtomicOrdering::Relaxed); // device advertises nothing
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
     // shorten the starvation deadline so the test stays quick
     session.params.credit_deadline = Duration::from_millis(300);
 
@@ -391,8 +412,13 @@ async fn credit_starvation_blocks_then_recovers() {
 async fn daemon_death_surfaces_as_disconnect() {
     let (app, state) = loopback(1024 * 1024);
     state.echo.store(true, AtomicOrdering::Relaxed);
-    state.die_after_data_frames.store(2, AtomicOrdering::Relaxed);
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
+    state
+        .die_after_data_frames
+        .store(2, AtomicOrdering::Relaxed);
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
     let mut os = session.output_stream();
 
     // 140 KB = three DATA_IN frames; the fake dies partway through them
@@ -425,7 +451,10 @@ async fn daemon_death_surfaces_as_disconnect() {
     assert!(closed, "output stream must close after disconnect");
 
     // further writes fail cleanly instead of panicking
-    assert!(matches!(session.write(b"x").await, Err(TransportError::Disconnected)));
+    assert!(matches!(
+        session.write(b"x").await,
+        Err(TransportError::Disconnected)
+    ));
     let _ = session.finish().await; // tolerated error path (writer may be gone)
     assert!(state.total_data_in.load(AtomicOrdering::Relaxed) >= 1);
 }
@@ -434,7 +463,12 @@ async fn daemon_death_surfaces_as_disconnect() {
 async fn absent_device_is_a_graceful_error() {
     // hermetic: the factory simply reports "nothing matched", like find_device does
     let r = Appliance::connect_with(
-        || Err(TransportError::DeviceNotFound { vid: DEFAULT_VID, pid: DEFAULT_PID }),
+        || {
+            Err(TransportError::DeviceNotFound {
+                vid: DEFAULT_VID,
+                pid: DEFAULT_PID,
+            })
+        },
         fast_params(),
     )
     .await;
@@ -442,7 +476,13 @@ async fn absent_device_is_a_graceful_error() {
         Err(e) => e,
         Ok(_) => panic!("expected DeviceNotFound"),
     };
-    assert!(matches!(err, TransportError::DeviceNotFound { vid: 0x1234, pid: 0x0001 }));
+    assert!(matches!(
+        err,
+        TransportError::DeviceNotFound {
+            vid: 0x1234,
+            pid: 0x0001
+        }
+    ));
     // message must be human-usable in logs
     let msg = err.to_string();
     assert!(msg.contains("0x1234") && msg.contains("0x0001"));
@@ -452,7 +492,10 @@ async fn absent_device_is_a_graceful_error() {
 #[tokio::test]
 async fn hotplug_monitor_registers_and_drops_cleanly() {
     // Real libusb registration; tolerates environments without a usable libusb runtime.
-    let targets = [Target { vid: DEFAULT_VID, pid: DEFAULT_PID }];
+    let targets = [Target {
+        vid: DEFAULT_VID,
+        pid: DEFAULT_PID,
+    }];
     match super::spawn_hotplug_monitor(&targets) {
         Ok((monitor, mut rx)) => {
             // No appliance is expected on a dev box: a quiet window is the normal case.
@@ -479,7 +522,10 @@ fn chunk_chunks_splits_at_the_payload_ceiling() {
 #[tokio::test]
 async fn output_stream_can_only_be_taken_once() {
     let (app, _state) = loopback(64 * 1024);
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
     let first = session.output_stream();
     let mut second = session.output_stream();
     assert!(second.recv().await.is_none()); // closed replacement
@@ -495,7 +541,9 @@ fn drain_decoded_is_defensive_about_malformed_stat_and_garbage() {
     let mut enc = Encoder::new();
     wire.extend_from_slice(&enc.push(FrameType::Stat, &[1, 2, 3]).unwrap());
     // good STAT right after — credit must still be applied
-    let good = StatPayload { free_input_bytes: 4321 };
+    let good = StatPayload {
+        free_input_bytes: 4321,
+    };
     wire.extend_from_slice(&enc.push(FrameType::Stat, &good.encode()).unwrap());
     // a DATA_OUT frame and a host→device frame smuggled onto the IN endpoint
     wire.extend_from_slice(&enc.push(FrameType::DataOut, b"payload").unwrap());
@@ -530,8 +578,17 @@ fn drain_decoded_is_defensive_about_malformed_stat_and_garbage() {
 
 #[test]
 fn open_request_serialises_with_the_provisional_schema() {
-    let profile = CodecProfile { video: "h264".into(), width: Some(1280), ..Default::default() };
-    let s = serde_json::to_string(&OpenReq { cmd: "open", path: "/a.mkv", profile: &profile }).unwrap();
+    let profile = CodecProfile {
+        video: "h264".into(),
+        width: Some(1280),
+        ..Default::default()
+    };
+    let s = serde_json::to_string(&OpenReq {
+        cmd: "open",
+        path: "/a.mkv",
+        profile: &profile,
+    })
+    .unwrap();
     assert!(s.contains("\"cmd\":\"open\""));
     assert!(s.contains("\"path\":\"/a.mkv\""));
     assert!(s.contains("\"video\":\"h264\""));
@@ -549,7 +606,11 @@ fn loopback_with(params: TransferParams) -> (Appliance, Arc<FakeState>) {
     let (h2d_tx, h2d_rx) = mpsc::channel::<Vec<u8>>();
     let (d2h_tx, d2h_rx) = mpsc::channel::<Vec<u8>>();
     spawn_fake_daemon(h2d_rx, d2h_tx, Arc::clone(&state));
-    let app = Appliance::connect_with_io(Box::new(FakeWrite(h2d_tx)), Box::new(FakeRead(d2h_rx)), params);
+    let app = Appliance::connect_with_io(
+        Box::new(FakeWrite(h2d_tx)),
+        Box::new(FakeRead(d2h_rx)),
+        params,
+    );
     (app, state)
 }
 
@@ -574,14 +635,28 @@ async fn ctrl_commands_close_ping_caps_follow_the_finalised_schema() {
     let caps = app.refresh_caps().await.unwrap();
     assert!(caps.summary().contains("mode=transcode"));
     assert_eq!(caps.limits.max_video_bitrate_kbps, 1000);
-    assert_eq!(app.caps_snapshot().map(|c| c.mode.clone()), Some("transcode".into()));
+    assert_eq!(
+        app.caps_snapshot().map(|c| c.mode.clone()),
+        Some("transcode".into())
+    );
     // ping: liveness ok
     app.ping().await.unwrap();
     // close: session teardown reaches the device and locks out further writes
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
     session.close().await.unwrap();
-    assert!(eventually(Duration::from_secs(2), || state.closed.load(AtomicOrdering::Relaxed)).await);
-    assert!(matches!(session.write(b"x").await, Err(TransportError::Protocol(_))));
+    assert!(
+        eventually(Duration::from_secs(2), || state
+            .closed
+            .load(AtomicOrdering::Relaxed))
+        .await
+    );
+    assert!(matches!(
+        session.write(b"x").await,
+        Err(TransportError::Protocol(_))
+    ));
     drop(session);
 
     let cmds = state.ctrl_cmds.lock().unwrap();
@@ -591,8 +666,7 @@ async fn ctrl_commands_close_ping_caps_follow_the_finalised_schema() {
     );
     // the close request on the wire is exactly the finalised shape
     let reqs = state.ctrl_reqs.lock().unwrap();
-    let close: serde_json::Value =
-        serde_json::from_slice(reqs.last().unwrap()).unwrap();
+    let close: serde_json::Value = serde_json::from_slice(reqs.last().unwrap()).unwrap();
     assert_eq!(close, serde_json::json!({ "cmd": "close" }));
 }
 
@@ -620,7 +694,9 @@ async fn open_clamps_the_profile_to_cached_caps() {
     app2.open_source("/share/x.mkv", &profile).await.unwrap();
     let reqs = state2.ctrl_reqs.lock().unwrap();
     let open: serde_json::Value = serde_json::from_slice(
-        reqs.iter().find(|r| String::from_utf8_lossy(r).contains("\"open\"")).unwrap(),
+        reqs.iter()
+            .find(|r| String::from_utf8_lossy(r).contains("\"open\""))
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(open["profile"]["video_bitrate_kbps"], 1000);
@@ -634,14 +710,23 @@ async fn open_clamps_the_profile_to_cached_caps() {
 async fn session_ceiling_and_device_busy_are_refused_locally_or_via_resp() {
     let (app, _state) = loopback_with(fast_params());
     app.set_max_sessions(1);
-    let _s1 = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
-    let err = app.open_source("/share/y.mkv", &CodecProfile::default()).await.unwrap_err();
+    let _s1 = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
+    let err = app
+        .open_source("/share/y.mkv", &CodecProfile::default())
+        .await
+        .unwrap_err();
     match err {
         TransportError::Protocol(m) => assert!(m.contains("ceiling"), "{m}"),
         other => panic!("expected local ceiling refusal, got {other:?}"),
     }
     drop(_s1); // frees the slot again
-    let mut _s2 = app.open_source("/share/y.mkv", &CodecProfile::default()).await.unwrap();
+    let mut _s2 = app
+        .open_source("/share/y.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
     // Serialized teardown (waits for its CTRL_RESP) so the next open's ack is
     // unambiguous — v1 responses carry no correlation id.
     _s2.close().await.unwrap();
@@ -651,7 +736,10 @@ async fn session_ceiling_and_device_busy_are_refused_locally_or_via_resp() {
     // (fresh appliance: no predecessor-session traffic to confuse the lane)
     let (app_b, state_b) = loopback_with(fast_params());
     state_b.busy.store(true, AtomicOrdering::Relaxed);
-    let err = app_b.open_source("/share/z.mkv", &CodecProfile::default()).await.unwrap_err();
+    let err = app_b
+        .open_source("/share/z.mkv", &CodecProfile::default())
+        .await
+        .unwrap_err();
     match err {
         TransportError::Protocol(m) => assert!(m.contains("busy"), "{m}"),
         other => panic!("expected busy refusal, got {other:?}"),
@@ -661,15 +749,27 @@ async fn session_ceiling_and_device_busy_are_refused_locally_or_via_resp() {
 #[tokio::test]
 async fn seek_send_path_puts_pos_on_a_seek_frame() {
     let (app, state) = loopback_with(fast_params());
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
     session.seek(123_456).await.unwrap();
-    assert!(eventually(Duration::from_secs(2), || {
-        state.seeks.lock().map(|s| s.contains(&123_456)).unwrap_or(false)
-    })
-    .await);
+    assert!(
+        eventually(Duration::from_secs(2), || {
+            state
+                .seeks
+                .lock()
+                .map(|s| s.contains(&123_456))
+                .unwrap_or(false)
+        })
+        .await
+    );
     // after finish, seek is refused (stream lifecycle respected)
     session.finish().await.unwrap();
-    assert!(matches!(session.seek(1).await, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        session.seek(1).await,
+        Err(TransportError::Protocol(_))
+    ));
 }
 
 #[tokio::test]
@@ -682,7 +782,10 @@ async fn reader_watchdog_fires_on_total_silence_not_on_timeouts_alone() {
         stall_deadline: Duration::from_millis(200),
     };
     let (app, state) = loopback_with(params);
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
     let mut os = session.output_stream();
     // healthy phase: STATs flow, no watchdog trip even though reads time out between them
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -691,9 +794,15 @@ async fn reader_watchdog_fires_on_total_silence_not_on_timeouts_alone() {
     state.stall.store(true, AtomicOrdering::Relaxed);
     assert!(eventually(Duration::from_secs(3), || app.is_disconnected()).await);
     // … and the output stream terminates instead of hanging
-    let closed = matches!(tokio::time::timeout(Duration::from_secs(2), os.recv()).await, Ok(None));
+    let closed = matches!(
+        tokio::time::timeout(Duration::from_secs(2), os.recv()).await,
+        Ok(None)
+    );
     assert!(closed, "output stream must close after watchdog");
-    assert!(matches!(session.write(b"x").await, Err(TransportError::Disconnected)));
+    assert!(matches!(
+        session.write(b"x").await,
+        Err(TransportError::Disconnected)
+    ));
 }
 
 /// WritePipe variant failing the first N transfers with Timeout (then delegating).
@@ -708,11 +817,14 @@ impl WritePipe for FailWrite {
         self.attempts.fetch_add(1, AtomicOrdering::Relaxed);
         let remaining = self.timeouts_remaining.load(AtomicOrdering::Relaxed);
         if remaining > 0 {
-            self.timeouts_remaining.store(remaining - 1, AtomicOrdering::Relaxed);
+            self.timeouts_remaining
+                .store(remaining - 1, AtomicOrdering::Relaxed);
             return Err(TransportError::Timeout);
         }
         match &self.inner {
-            Some(tx) => tx.send(data.to_vec()).map_err(|_| TransportError::Disconnected),
+            Some(tx) => tx
+                .send(data.to_vec())
+                .map_err(|_| TransportError::Disconnected),
             None => Ok(()),
         }
     }
@@ -741,8 +853,14 @@ fn fail_loopback(timeouts: usize) -> (Appliance, Arc<AtomicUsize>, Arc<FakeState
 async fn writer_retries_transient_out_timeouts_instead_of_dying() {
     // Two transient OUT timeouts, then delivery recovers within the attempt budget.
     let (app, attempts, _state) = fail_loopback(2);
-    let mut session = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap();
-    assert!(!app.is_disconnected(), "transient timeouts must not kill the link");
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
+    assert!(
+        !app.is_disconnected(),
+        "transient timeouts must not kill the link"
+    );
     assert_eq!(attempts.load(AtomicOrdering::Relaxed), 3); // open needed all three attempts
     // subsequent traffic flows normally
     session.write(b"hello").await.unwrap();
@@ -750,10 +868,13 @@ async fn writer_retries_transient_out_timeouts_instead_of_dying() {
     let mut got = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while got.len() < 5 {
-        let chunk = tokio::time::timeout(deadline.saturating_duration_since(tokio::time::Instant::now()), os.recv())
-            .await
-            .expect("echo stalled")
-            .expect("stream closed early");
+        let chunk = tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            os.recv(),
+        )
+        .await
+        .expect("echo stalled")
+        .expect("stream closed early");
         got.extend_from_slice(&chunk);
     }
     assert_eq!(&got, b"hello");
@@ -763,9 +884,15 @@ async fn writer_retries_transient_out_timeouts_instead_of_dying() {
 async fn writer_gives_up_after_the_attempt_budget_and_marks_lost() {
     // Permanent OUT stalls: WRITE_MAX_ATTEMPTS exhausted → link lost, sessions end.
     let (app, attempts, _state) = fail_loopback(usize::MAX / 2);
-    let err = app.open_source("/share/x.mkv", &CodecProfile::default()).await.unwrap_err();
+    let err = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap_err();
     assert!(matches!(err, TransportError::Disconnected), "{err:?}");
-    assert_eq!(attempts.load(AtomicOrdering::Relaxed), super::WRITE_MAX_ATTEMPTS as usize);
+    assert_eq!(
+        attempts.load(AtomicOrdering::Relaxed),
+        super::WRITE_MAX_ATTEMPTS as usize
+    );
     assert!(app.is_disconnected());
 }
 
@@ -777,7 +904,10 @@ async fn degraded_marking_cycles_through_failures_and_recovery() {
     assert!(matches!(err, TransportError::Protocol(_)));
     let status = app.status();
     assert!(status.connected);
-    assert!(status.degraded.is_some(), "failed caps fetch must mark degraded");
+    assert!(
+        status.degraded.is_some(),
+        "failed caps fetch must mark degraded"
+    );
     assert!(status.caps.is_none());
     // recovery: caps flow again, marking clears
     state.reject_caps.store(false, AtomicOrdering::Relaxed);
@@ -788,28 +918,49 @@ async fn degraded_marking_cycles_through_failures_and_recovery() {
 
 #[test]
 fn target_parsing_and_list_building() {
-    assert_eq!(parse_target("0x1234:0x0001"), Some(Target { vid: 0x1234, pid: 0x0001 }));
+    assert_eq!(
+        parse_target("0x1234:0x0001"),
+        Some(Target {
+            vid: 0x1234,
+            pid: 0x0001
+        })
+    );
     assert_eq!(parse_target("4660:1"), Some(Target { vid: 4660, pid: 1 }));
-    assert_eq!(parse_target("0xABCD:0xef"), Some(Target { vid: 0xabcd, pid: 0xef }));
+    assert_eq!(
+        parse_target("0xABCD:0xef"),
+        Some(Target {
+            vid: 0xabcd,
+            pid: 0xef
+        })
+    );
     assert_eq!(parse_target("nonsense"), None);
     assert_eq!(parse_target("1:2:3"), None);
     assert_eq!(parse_target("70000:1"), None); // u16 overflow
 
-    let primary = Target { vid: 0x1234, pid: 0x0001 };
+    let primary = Target {
+        vid: 0x1234,
+        pid: 0x0001,
+    };
     let list = target_list(
         primary,
         &[
             "0x1234:0x0001".into(), // duplicate of primary: skipped
             "0xdead:0xbeef".into(),
-            "garbage".into(),       // logged + skipped, never fatal
+            "garbage".into(), // logged + skipped, never fatal
             "1:2".into(),
         ],
     );
     assert_eq!(
         list,
         vec![
-            Target { vid: 0x1234, pid: 0x0001 },
-            Target { vid: 0xdead, pid: 0xbeef },
+            Target {
+                vid: 0x1234,
+                pid: 0x0001
+            },
+            Target {
+                vid: 0xdead,
+                pid: 0xbeef
+            },
             Target { vid: 1, pid: 2 },
         ]
     );
@@ -823,7 +974,16 @@ fn presence_check_never_panics_with_or_without_libusb() {
     // where the answer is always false/None).
     let _ = appliance_present(DEFAULT_VID, DEFAULT_PID);
     let _ = appliance_present_any(
-        &[Target { vid: DEFAULT_VID, pid: DEFAULT_PID }, Target { vid: 0xdead, pid: 0xbeef }],
+        &[
+            Target {
+                vid: DEFAULT_VID,
+                pid: DEFAULT_PID,
+            },
+            Target {
+                vid: 0xdead,
+                pid: 0xbeef,
+            },
+        ],
         true,
     );
 }

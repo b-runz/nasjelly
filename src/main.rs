@@ -53,7 +53,11 @@ enum Cli {
 
 fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     let mut args = args.peekable();
-    if args.peek().map(|s| s == "usb-transcode-test").unwrap_or(false) {
+    if args
+        .peek()
+        .map(|s| s == "usb-transcode-test")
+        .unwrap_or(false)
+    {
         args.next();
         let mut cfg_path = PathBuf::from("nasjelly.toml");
         let mut source: Option<PathBuf> = None;
@@ -75,7 +79,10 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli, String> {
         Ok(Cli::UsbTranscodeTest { cfg_path, source })
     } else {
         Ok(Cli::Server {
-            cfg_path: args.next().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("nasjelly.toml")),
+            cfg_path: args
+                .next()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("nasjelly.toml")),
         })
     }
 }
@@ -84,7 +91,9 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli, String> {
 async fn main() {
     match parse_cli(std::env::args().skip(1)) {
         Ok(Cli::Server { cfg_path }) => run_server(cfg_path).await,
-        Ok(Cli::UsbTranscodeTest { cfg_path, source }) => run_usb_transcode_test(&cfg_path, &source).await,
+        Ok(Cli::UsbTranscodeTest { cfg_path, source }) => {
+            run_usb_transcode_test(&cfg_path, &source).await
+        }
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
@@ -102,7 +111,11 @@ async fn run_server(cfg_path: PathBuf) {
     };
     for f in &cfg.folders {
         if !f.path.is_dir() {
-            eprintln!("warning: folder {} ({}) does not exist", f.name, f.path.display());
+            eprintln!(
+                "warning: folder {} ({}) does not exist",
+                f.name,
+                f.path.display()
+            );
         }
     }
 
@@ -115,13 +128,19 @@ async fn run_server(cfg_path: PathBuf) {
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            eprintln!("warning: cannot run {tool:?}; set its full path in the config (playback will fail)");
+            eprintln!(
+                "warning: cannot run {tool:?}; set its full path in the config (playback will fail)"
+            );
         }
     }
 
     let port = cfg.port;
     let state = Arc::new(api::AppState::new(cfg));
-    tokio::spawn(discovery::run(port, state.server_id.clone(), state.cfg.server_name.clone()));
+    tokio::spawn(discovery::run(
+        port,
+        state.server_id.clone(),
+        state.cfg.server_name.clone(),
+    ));
 
     let app = api::router(state).map_request(normalize_path);
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
@@ -132,9 +151,12 @@ async fn run_server(cfg_path: PathBuf) {
         }
     };
     println!("nasjelly listening on http://0.0.0.0:{port}");
-    axum::serve(listener, axum::ServiceExt::<Request>::into_make_service(app))
-        .await
-        .unwrap();
+    axum::serve(
+        listener,
+        axum::ServiceExt::<Request>::into_make_service(app),
+    )
+    .await
+    .unwrap();
 }
 
 /// Debug harness for the USB hardware-transcode appliance (step H3 prep, §11.7
@@ -177,14 +199,18 @@ async fn run_usb_transcode_test(cfg_path: &Path, source: &Path) {
             println!("decision hook: USB appliance candidate available")
         }
         crate::probe::BackendCandidate::LocalOnly => {
-            println!("decision hook: no appliance candidate (disabled or not present); the local transcode path would be used")
+            println!(
+                "decision hook: no appliance candidate (disabled or not present); the local transcode path would be used"
+            )
         }
     }
 
     #[cfg(not(feature = "usb"))]
     {
         let _ = source;
-        eprintln!("this build has USB support compiled out (--no-default-features); rebuild with default features to test the appliance");
+        eprintln!(
+            "this build has USB support compiled out (--no-default-features); rebuild with default features to test the appliance"
+        );
         std::process::exit(1);
     }
 
@@ -225,7 +251,10 @@ async fn run_usb_transcode_test(cfg_path: &Path, source: &Path) {
             audio_codec: Some("aac".into()),
             audio_channels: Some(2),
         };
-        let mut session = match app.open_source(&source.display().to_string(), &profile).await {
+        let mut session = match app
+            .open_source(&source.display().to_string(), &profile)
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("appliance refused the source: {e}");
@@ -291,7 +320,9 @@ async fn run_usb_transcode_test(cfg_path: &Path, source: &Path) {
             std::process::exit(4);
         }
         if received == 0 {
-            eprintln!("no transcoded output received (daemon echoing? see G3 loopback expectations)");
+            eprintln!(
+                "no transcoded output received (daemon echoing? see G3 loopback expectations)"
+            );
             std::process::exit(5);
         }
         println!("OK — skeleton passed; H3 adds packaging/seek semantics, H4 failover");
@@ -322,7 +353,9 @@ mod tests {
 
     #[test]
     fn cli_subcommand_parses_source_and_optional_config() {
-        match parse_cli(["usb-transcode-test".to_string(), "/share/x.mkv".to_string()].into_iter()).unwrap() {
+        match parse_cli(["usb-transcode-test".to_string(), "/share/x.mkv".to_string()].into_iter())
+            .unwrap()
+        {
             Cli::UsbTranscodeTest { cfg_path, source } => {
                 assert_eq!(cfg_path, PathBuf::from("nasjelly.toml"));
                 assert_eq!(source, PathBuf::from("/share/x.mkv"));
@@ -348,8 +381,20 @@ mod tests {
     fn cli_subcommand_rejects_bad_usage() {
         assert!(parse_cli(["usb-transcode-test".to_string()].into_iter()).is_err()); // no source
         assert!(
-            parse_cli(["usb-transcode-test", "a.mkv", "b.mkv"].into_iter().map(str::to_string)).is_err()
+            parse_cli(
+                ["usb-transcode-test", "a.mkv", "b.mkv"]
+                    .into_iter()
+                    .map(str::to_string)
+            )
+            .is_err()
         ); // two sources
-        assert!(parse_cli(["usb-transcode-test", "--config"].into_iter().map(str::to_string)).is_err()); // dangling flag
+        assert!(
+            parse_cli(
+                ["usb-transcode-test", "--config"]
+                    .into_iter()
+                    .map(str::to_string)
+            )
+            .is_err()
+        ); // dangling flag
     }
 }

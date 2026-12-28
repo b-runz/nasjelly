@@ -51,12 +51,16 @@ mod tests {
     fn converts_timestamps_and_adds_header() {
         let srt = "1\r\n00:00:01,500 --> 00:00:03,000\r\nHello <i>there</i>\r\n\r\n";
         let vtt = srt_to_vtt(srt);
-        assert_eq!(vtt, "WEBVTT\n\n1\n00:00:01.500 --> 00:00:03.000\nHello <i>there</i>\n\n");
+        assert_eq!(
+            vtt,
+            "WEBVTT\n\n1\n00:00:01.500 --> 00:00:03.000\nHello <i>there</i>\n\n"
+        );
     }
 
     #[test]
     fn strips_ass_overrides_and_font_tags() {
-        let srt = "1\n00:00:01,000 --> 00:00:02,000\n{\\an8}<font color=\"#ff0000\">Top, red</font>\n";
+        let srt =
+            "1\n00:00:01,000 --> 00:00:02,000\n{\\an8}<font color=\"#ff0000\">Top, red</font>\n";
         let vtt = srt_to_vtt(srt);
         assert!(vtt.contains("\nTop, red\n"));
         assert!(!vtt.contains('{') && !vtt.contains("<font"));
