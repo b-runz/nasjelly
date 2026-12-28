@@ -7,6 +7,10 @@ mod mkv;
 mod playback;
 mod probe;
 mod stream;
+// Skeleton until H3 wires the playback pipeline to it; several items (hotplug
+// monitor, presence probe) intentionally have no in-binary caller yet.
+#[allow(dead_code)]
+mod usb_dev;
 mod vtt;
 
 use axum::extract::Request;

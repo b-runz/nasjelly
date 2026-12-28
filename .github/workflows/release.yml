@@ -21,7 +21,9 @@ jobs:
           rustup target add armv5te-unknown-linux-musleabi
 
       - name: Build (static musl, lld linker)
-        run: cargo build --release --target armv5te-unknown-linux-musleabi
+        # --no-default-features: the QNAP target has no libusb to link against, so
+        # the USB appliance transport (feature "usb") is compiled out there.
+        run: cargo build --release --target armv5te-unknown-linux-musleabi --no-default-features
 
       - name: Verify static ARM binary
         run: |
