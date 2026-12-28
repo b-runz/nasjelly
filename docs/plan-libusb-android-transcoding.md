@@ -221,6 +221,155 @@ types: CTRL_REQ, CTRL_RESP, DATA_IN (source bytes), DATA_OUT (transcoded bytes),
 ## 10. Deliverables of this plan phase
 
 - [x] This document
-- [ ] Target pmOS device shortlist + peripheral-mode UDC confirmation (check pmOS
-      device wiki for `dwc3`/`musb` peripheral support)
-- [ ] M0 benchmark results (fill into §7 once measured)
+- [x] Cross-repo implementation spec for Pixel 5 → §11
+- [ ] M0 gadget loopback benchmark on redfin (fill into §7 once measured)
+- [ ] Venus **encoder** proof (currently untested — gate G2 below)
+
+---
+
+## 11. Implementation spec: Pixel 5 (redfin) + `postmarket-pixel5`
+
+Self-contained spec for making **nasjelly + a Pixel 5 running pmOS** work as the
+hw-transcode appliance. Written to be executable from a clean checkout of the two
+repos alone.
+
+### 11.1 Repos and roles
+
+| Repo | Path | Role in this feature |
+|---|---|---|
+| `nasjelly` | `~/source/nasjelly` (this repo, branch `plan/libusb-android-transcoding`) | Host side: libusb transport, session mgmt, playback integration |
+| `postmarket-pixel5` | `~/source/postmarket-pixel5` | Device side: kernel config, device package, transcode daemon APKBUILD, build/flash |
+| `mainline-redfin-kernel` | submodule `postmarket-pixel5/kernel/linux` (GitHub `b-runz/mainline-redfin-kernel`, branch `redfin`) | Only touched if a kernel config/dts change is needed (expected: none — see 11.3) |
+
+Do not edit the kernel repo from the distribution repo except via the normal DEV
+loop (`DEV=1 scripts/build-and-flash.sh`); commit kernel changes in the kernel repo.
+
+### 11.2 What is already proven on redfin (from `postmarket-pixel5/docs`)
+
+- **USB gadget works on this device today**: the initramfs composes a configfs gadget
+  with RNDIS (`usb0`, 172.16.42.1) and `serial-console.sh` reconfigures it at boot —
+  so DWC3 peripheral mode + typec orientation on redfin is functional.
+- **Kernel config already has everything needed** (verified in
+  `apkbuilds/device/testing/linux-google-redfin/config-google-redfin.aarch64`):
+  `CONFIG_USB_DWC3=y`, `CONFIG_USB_DWC3_DUAL_ROLE=y`, `CONFIG_USB_DWC3_QCOM=y`,
+  `CONFIG_TYPEC_QCOM_PMIC=m`, `CONFIG_USB_LIBCOMPOSITE=y`, `CONFIG_USB_CONFIGFS=y`,
+  `CONFIG_USB_CONFIGFS_F_FS=y`. All built-in, not modules.
+- **Venus VPU**: `qcom-venus-decoder` (`/dev/video0`) is bit-exact proven (H3–H6);
+  `qcom-venus-encoder` (`/dev/video1`) **exists but has never been tested** — this is
+  the single biggest technical unknown (gate G2, §11.5).
+- Build/flash flow: `AVB_KEY=... scripts/build-and-flash.sh` (clean/mirror/DEV modes,
+  see that repo's README). Evidence convention: `docs/evidence/H<n>/`.
+
+### 11.3 Device-side steps (postmarket-pixel5)
+
+**D1 — Gadget loopback proof (no code, manual, via SSH over the existing usb0 RNDIS).**
+Add an f_fs function alongside rndis.usb0 (mirror the `serial-console.sh` reconfigure
+pattern, or use a scratch gadget `g-tc` to avoid disturbing the rescue path):
+
+```sh
+mount -t configfs none /sys/kernel/config 2>/dev/null || true
+cd /sys/kernel/config/usb_gadget
+gt=g-tc
+mkdir $gt && cd $gt
+mkdir functions/ffs.tc
+# descriptors: vendor-specific interface, bulk OUT ep1 + bulk IN ep2 (+ ints
+# tbd), bDeviceClass=0xff — minimal 0x1234:0x0001
+ln -s functions/ffs.tc configs/... # via gadget setup (ffs has no auto-config;
+# write UDC name last: after `echo ... > UDC`, daemon opens ep0 -> ep files appear)
+```
+
+Host side (any Linux box): `python -m pip install pyusb`, claim interface 0, run a
+bidirectional loopback benchmark with 64 KiB transfers. **Gate G1: sustained
+> 30 MB/s each direction** (Pixel 5 is USB 3.1 Gen1; expect far more if the link
+negotiates SuperSpeed — record actual `lsusb -t` speed).
+If f_fs ep-file ergonomics fight us (poll/splice), fallback: keep f_fs but wrap in a
+small chardev via `CONFIG_USB_RAW_GADGET`-style userspace is NOT needed — f_fs is
+fine; only escalate to a kernel patch if G1 fails.
+
+**D2 — Venus encoder proof (on device, before any daemon work).**
+
+```sh
+ffmpeg -f rawvideo -pix_fmt nv12 -s 1920x1080 -r 30 -i /dev/zero \
+  -frames:v 300 -c:v h264_v4l2m2m -b:v 4M -f mp4 out.mp4   # /dev/video1
+# or via v4l2-ctl --set-std / --try-vbi ... ; simplest: ffmpeg -c:v h264_v4l2m2m
+```
+
+Record: profiles/levels via `v4l2-ctl --list-codecs`, max res/fps, concurrent-session
+limit, 10-bit support. **Gate G2: sustained ≥ 1× realtime 1080p H.264 encode.**
+If `h264_v4l2m2m` won't drive venus-enc, try the stateless path
+(`v4l2-stateless` + `h264_v4l2m2m` fallbacks) or file an upstream bug — do not fork
+the venus driver for M2. Evidence → `docs/evidence/H7/`.
+
+**D3 — New APKBUILD: `nasjelly-tcd` (transcode daemon).**
+Create `apkbuilds/device/testing/nasjelly-tcd/` (or `apkbuilds/community/` if placed
+outside `device/`; add to `configs/channels.cfg` visibility as needed):
+
+- Language: **Rust** (musl target available via Alpine `rust` apkb; matches nasjelly
+  code reuse for the framing crate) or C if build weight matters. Decision at D3 time.
+- Shared crate `nasjelly-tc-proto` (framing, seq, flow control) — develop in the
+  nasjelly repo under `proto/` and vendor/publish as an apk dep, or duplicate minimally
+  until stable. Spec: keep the wire format frozen at v1 before D4.
+- Daemon responsibilities: open f_fs ep0 → ep files; parse CTRL frames; drive
+  ffmpeg (`-c:v h264_v4l2m2m` … `-f mp4`/`matroska` pipe) as the M2 transcode engine
+  (hand-rolled V4L2 later, M3+); STAT/credit flow control; watchdog; JSON capability
+  report emitted at startup for the host to read over the control plane.
+- Installs: `/usr/bin/nasjelly-tcd`, `/etc/init.d/nasjelly-tcd` (OpenRC),
+  udev-free (ep files are owned by the daemon's user; ship a `video`-group-style
+  solution via the init script running as root and dropping privs, or set
+  `RUNDIR` perms — decide at implementation).
+
+**D4 — Device package integration (`device-google-redfin`).**
+
+- `depends+=nasjelly-tcd`.
+- Ship a gadget-config snippet + OpenRC `.start`: on boot (and on `usb0` gadget
+  change) create `g-tc` with the `ffs.tc` function and bind to the same UDC as the
+  existing rndis gadget (composite: rndis + ffs). Model on `serial-console.sh`
+  step-2/3 logic; prefer a dedicated script
+  `files/nasjelly-gadget.sh` installed by the device package.
+- Do **not** put gadget setup in initfs (keep first-boot rescue path untouched);
+  rootfs boot is fine.
+- kernel-cmdline / modules: none expected (all built-in; venus already loaded).
+
+**D5 — Build, flash, evidence.**
+
+- `AVB_KEY=... DEV=1 scripts/build-and-flash.sh` for the dev loop; final artifact via
+  clean mode (committed sha512sums untouched unless kernel `_commit` changes).
+- Record H7+ evidence in `docs/evidence/` following the existing format:
+  G1 loopback numbers, `lsusb -t`, G2 encoder proof, end-to-end transcode run,
+  `dmesg` venus IRQ counters.
+
+### 11.4 Host-side steps (nasjelly)
+
+**H1 — `src/usb_dev.rs`**: libusb binding via `rusb` (add to `Cargo.toml`);
+ discovery by VID/PID `0x1234:0x0001` (final VID/PID set in D1); hotplug via
+ `rusb` context hotplug; sync-transfer thread bridged to tokio channels.
+
+**H2 — Framing crate** `proto/` (workspace member): encode/decode §4.2 frames,
+ seq/credit state machine; shared with `nasjelly-tcd` (D3).
+
+**H3 — Session API + playback integration**: `probe.rs` capability check →
+ `transcode_backend::UsbAppliance` implementing the same interface as the local
+ ffmpeg path; config `[usb_device] enable/vid/pid/max_sessions/fallback_local`.
+
+**H4 — Failover**: appliance disconnect mid-stream → mark degraded, fall back to
+ local transcode or direct play; retry with backoff.
+
+### 11.5 Gates & acceptance criteria
+
+| Gate | Where | Criterion |
+|---|---|---|
+| G1 | D1 | libusb loopback > 30 MB/s sustained both directions; record negotiated speed |
+| G2 | D2 | Venus encoder ≥ 1× realtime 1080p H.264; capability list recorded |
+| G3 | D3+D4+H1+H2 | Host↔daemon echo loopback through the real gadget, credit flow control under a 2× oversubscribe attempt (no overrun, no stall) |
+| G4 | H3 | nasjelly plays a 1080p HEVC source through the appliance end-to-end (HLS or direct), client startup < 5 s |
+| G5 | H4 | Kill daemon mid-stream → host recovers via fallback without crash |
+
+### 11.6 Suggested commit/branch layout
+
+- `nasjelly`: keep `plan/libusb-android-transcoding` for the spec; implementation on
+  `feat/usb-transcode` (H1–H4 as separate commits/PRs).
+- `postmarket-pixel5`: `feat/usb-transcode` branch; D3 APKBUILD + D4 device package
+  changes in one commit each; D1/D2 are evidence-only (no tree changes except
+  `docs/evidence/H7/`).
+- Kernel repo: untouched unless G1 forces a config/dts change (then a small PR on
+  `redfin` branch + `_commit` bump + checksum regen per the pixel5 README).
