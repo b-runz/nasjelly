@@ -54,8 +54,8 @@
 //! without any player-visible change.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::UsbDevice;
@@ -119,9 +119,15 @@ pub struct FeedPlan {
 pub fn feed_plan(size: u64, target: u64, preamble_bytes: u64) -> FeedPlan {
     let target = target.min(size);
     if target == 0 || target <= preamble_bytes {
-        FeedPlan { preamble: None, resume_at: 0 }
+        FeedPlan {
+            preamble: None,
+            resume_at: 0,
+        }
     } else {
-        FeedPlan { preamble: Some((0, preamble_bytes.min(size))), resume_at: target }
+        FeedPlan {
+            preamble: Some((0, preamble_bytes.min(size))),
+            resume_at: target,
+        }
     }
 }
 
@@ -191,7 +197,21 @@ pub fn next_action(
     if !same_job {
         return Action::Restart;
     }
-    let produced = produced_max.unwrap_or_else(|| first.saturating_sub(1));
+    let Some(produced) = produced_max else {
+        // No csv yet — nothing has been recorded. A segment behind the run's
+        // start cannot exist (a linear stream cannot rewind); an ahead one is
+        // simply being produced (or the producer already died trying).
+        if n < first {
+            return Action::Restart;
+        }
+        return if repack_alive {
+            Action::KeepWaiting
+        } else {
+            Action::Fail(format!(
+                "repack ended without producing any segment (want {n})"
+            ))
+        };
+    };
     if produced >= n {
         return Action::Serve(dir.join(format!("{n}.ts")));
     }
@@ -258,13 +278,19 @@ impl Repack {
             .spawn()
             .map_err(|e| format!("cannot start repack ffmpeg: {e}"))?;
         let stdin = child.stdin.take().ok_or("repack ffmpeg exposed no stdin")?;
-        Ok(Repack { child, stdin: Some(stdin) })
+        Ok(Repack {
+            child,
+            stdin: Some(stdin),
+        })
     }
 
     async fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         match self.stdin.as_mut() {
-            Some(w) => w.write_all(bytes).await.map_err(|e| format!("repack stdin: {e}")),
+            Some(w) => w
+                .write_all(bytes)
+                .await
+                .map_err(|e| format!("repack stdin: {e}")),
             None => Err("repack stdin already closed".into()),
         }
     }
@@ -330,7 +356,11 @@ async fn feed_source(
         }
     }
     // Main phase from the resume offset.
-    if file.seek(std::io::SeekFrom::Start(plan.resume_at)).await.is_err() {
+    if file
+        .seek(std::io::SeekFrom::Start(plan.resume_at))
+        .await
+        .is_err()
+    {
         eprintln!("usb feed: resume seek failed");
         return;
     }
@@ -369,7 +399,10 @@ async fn feed_source(
 
 /// Lock-and-write helper: `None` means `stop` already stole the session for
 /// teardown — treat that as cancellation, never a panic.
-async fn write_session(session: &Arc<tokio::sync::Mutex<Option<Session>>>, buf: &[u8]) -> Result<(), usb_dev::TransportError> {
+async fn write_session(
+    session: &Arc<tokio::sync::Mutex<Option<Session>>>,
+    buf: &[u8],
+) -> Result<(), usb_dev::TransportError> {
     let mut guard = session.lock().await;
     match guard.as_mut() {
         Some(s) => s.write(buf).await,
@@ -379,7 +412,12 @@ async fn write_session(session: &Arc<tokio::sync::Mutex<Option<Session>>>, buf: 
 
 /// Pump appliance DATA_OUT into the repack child until the stream ends (device
 /// EOD, link loss or task abort), then let ffmpeg finalise the segments.
-async fn pump_output(app: Arc<Appliance>, mut os: usb_dev::OutputStream, repack: Repack, producer_done: Arc<AtomicBool>) {
+async fn pump_output(
+    app: Arc<Appliance>,
+    mut os: usb_dev::OutputStream,
+    repack: Repack,
+    producer_done: Arc<AtomicBool>,
+) {
     let mut repack = repack;
     while let Some(chunk) = os.recv().await {
         if let Err(e) = repack.feed(&chunk).await {
@@ -479,9 +517,12 @@ impl UsbBackend {
 
     /// Open a fresh run producing from segment `first` and wire the tasks.
     async fn start(&self, spec: &UsbJob<'_>, first: usize) -> Result<(), String> {
-        let dir = self.base.join(format!("{}-{first}", crate::library::hash_id(&spec.key)));
+        let dir = self
+            .base
+            .join(format!("{}-{first}", crate::library::hash_id(&spec.key)));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 
         // Reopen-seek positioning: approximate byte offset for this segment's
         // start, then the preamble/resume plan (module docs "Seek strategy").
@@ -496,11 +537,16 @@ impl UsbBackend {
         );
 
         let path = spec.path.to_path_buf();
-        let mut session = match self.app.open_source(&path.to_string_lossy(), &spec.profile).await {
+        let mut session = match self
+            .app
+            .open_source(&path.to_string_lossy(), &spec.profile)
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 if matches!(e, usb_dev::TransportError::Disconnected) {
-                    self.app.mark_degraded(format!("open failed with link loss: {e}"));
+                    self.app
+                        .mark_degraded(format!("open failed with link loss: {e}"));
                 }
                 return Err(format!("appliance open failed: {e}"));
             }
@@ -510,7 +556,12 @@ impl UsbBackend {
         let producer_done = Arc::new(AtomicBool::new(false));
         let slot = Arc::new(tokio::sync::Mutex::new(Some(session)));
         let repack = Repack::spawn(&self.ffmpeg, &dir, first)?;
-        let feeder = tokio::spawn(feed_source(path, plan, Arc::clone(&slot), Arc::clone(&cancel)));
+        let feeder = tokio::spawn(feed_source(
+            path,
+            plan,
+            Arc::clone(&slot),
+            Arc::clone(&cancel),
+        ));
         let pump = tokio::spawn(pump_output(
             Arc::clone(&self.app),
             os,
@@ -556,7 +607,8 @@ impl UsbBackend {
                                 // drop segments the client has moved past
                                 if let Some(max) = produced {
                                     for old in (j.first..max).filter(|&s| s + 3 < n) {
-                                        let _ = std::fs::remove_file(j.dir.join(format!("{old}.ts")));
+                                        let _ =
+                                            std::fs::remove_file(j.dir.join(format!("{old}.ts")));
                                     }
                                 }
                                 return Ok(p);
@@ -570,7 +622,10 @@ impl UsbBackend {
                                 // when the link is involved, then hand the
                                 // reason to the caller (H4 fallback decision).
                                 if self.app.is_disconnected() {
-                                    self.app.mark_degraded(format!("job {} died before segment {n}: {msg}", j.key));
+                                    self.app.mark_degraded(format!(
+                                        "job {} died before segment {n}: {msg}",
+                                        j.key
+                                    ));
                                 }
                                 failure = Some(msg);
                             }
@@ -588,11 +643,17 @@ impl UsbBackend {
                     old_job = guard.take();
                 }
             }
-            if let Some(mut old) = old_job {
-                if old.key == spec.key && self.app.is_disconnected() {
-                    self.app.mark_degraded(format!("job {} replaced after link loss", old.key));
+            if restart {
+                // Teardown of a replaced job (if any) then fresh startup — both
+                // outside the lock. A brand-new backend has `old_job == None`
+                // but still owes the caller a *started* job.
+                if let Some(mut old) = old_job {
+                    if old.key == spec.key && self.app.is_disconnected() {
+                        self.app
+                            .mark_degraded(format!("job {} replaced after link loss", old.key));
+                    }
+                    Self::stop_job(&mut old).await;
                 }
-                Self::stop_job(&mut old).await;
                 self.start(spec, n).await?;
             }
             if Instant::now() > deadline {
@@ -632,7 +693,10 @@ impl UsbManager {
             cfg,
             ffmpeg,
             base: transcode_base,
-            state: tokio::sync::Mutex::new(State { backend: None, degraded: None }),
+            state: tokio::sync::Mutex::new(State {
+                backend: None,
+                degraded: None,
+            }),
         }
     }
 
@@ -665,14 +729,22 @@ impl UsbManager {
             return None;
         }
         let targets = self.cfg.targets();
-        match usb_dev::connect_targets(&targets, self.cfg.require_vendor_class, TransferParams::default()).await
+        match usb_dev::connect_targets(
+            &targets,
+            self.cfg.require_vendor_class,
+            TransferParams::default(),
+        )
+        .await
         {
             Ok(app) => {
                 let app = Arc::new(app);
                 // Caps fetch at connect time (H3a rule 1); failure marks the
                 // device degraded inside refresh_caps but does not block use.
                 let _ = app.refresh_caps().await;
-                let cap = app.caps_snapshot().map(|c| c.limits.max_sessions).unwrap_or(usize::MAX);
+                let cap = app
+                    .caps_snapshot()
+                    .map(|c| c.limits.max_sessions)
+                    .unwrap_or(usize::MAX);
                 app.set_max_sessions(self.cfg.max_sessions.min(cap));
                 let backend = Arc::new(UsbBackend::new(
                     Arc::clone(&app),
@@ -697,7 +769,11 @@ impl UsbManager {
     /// Negotiate an item against the appliance caps (retrying the caps fetch
     /// once if the cache is empty). `Err(reasons)` ⇒ the appliance must not
     /// take this item; callers use the local path and log the reasons.
-    pub async fn negotiate(&self, info: &MediaInfo, audio: Option<&Stream>) -> Result<Negotiated, Vec<String>> {
+    pub async fn negotiate(
+        &self,
+        info: &MediaInfo,
+        audio: Option<&Stream>,
+    ) -> Result<Negotiated, Vec<String>> {
         let Some(app) = self.appliance().await else {
             return Err(vec!["appliance not connected".into()]);
         };
@@ -764,17 +840,44 @@ mod tests {
     #[test]
     fn feed_plans_cover_preamble_and_small_targets() {
         // target inside the preamble window: just feed from the start
-        assert_eq!(feed_plan(10_000, 0, 512), FeedPlan { preamble: None, resume_at: 0 });
-        assert_eq!(feed_plan(10_000, 300, 512), FeedPlan { preamble: None, resume_at: 0 });
+        assert_eq!(
+            feed_plan(10_000, 0, 512),
+            FeedPlan {
+                preamble: None,
+                resume_at: 0
+            }
+        );
+        assert_eq!(
+            feed_plan(10_000, 300, 512),
+            FeedPlan {
+                preamble: None,
+                resume_at: 0
+            }
+        );
         // mid-file target: header first, then resume at the target
         assert_eq!(
             feed_plan(10_000, 6_000, 512),
-            FeedPlan { preamble: Some((0, 512)), resume_at: 6_000 }
+            FeedPlan {
+                preamble: Some((0, 512)),
+                resume_at: 6_000
+            }
         );
         // target past EOF clamps to the file end; a clamped target inside the
         // preamble window just feeds from the start (whole tiny file)
-        assert_eq!(feed_plan(100, 5_000, 512), FeedPlan { preamble: None, resume_at: 0 });
-        assert_eq!(feed_plan(300, 250, 512), FeedPlan { preamble: None, resume_at: 0 });
+        assert_eq!(
+            feed_plan(100, 5_000, 512),
+            FeedPlan {
+                preamble: None,
+                resume_at: 0
+            }
+        );
+        assert_eq!(
+            feed_plan(300, 250, 512),
+            FeedPlan {
+                preamble: None,
+                resume_at: 0
+            }
+        );
     }
 
     #[test]
@@ -784,7 +887,10 @@ mod tests {
         assert!(s.contains("-f matroska -i pipe:0"), "{s}");
         assert!(s.contains("-c copy"), "{s}");
         assert!(s.contains("-f segment -segment_format mpegts"), "{s}");
-        assert!(s.contains(&format!("-segment_time {:.3}", hls::TARGET_SEGMENT_SECS)), "{s}");
+        assert!(
+            s.contains(&format!("-segment_time {:.3}", hls::TARGET_SEGMENT_SECS)),
+            "{s}"
+        );
         assert!(s.contains("-segment_start_number 3"), "{s}");
         assert!(s.ends_with("-segment_list_type csv /t/dir/%d.ts"), "{s}");
         assert!(s.contains("-segment_list /t/dir/list.csv"), "{s}");
@@ -798,21 +904,39 @@ mod tests {
         // no job / different job → restart
         assert_eq!(next_action(false, 0, None, true, 0, dir), Action::Restart);
         // produced covers n → serve
-        assert_eq!(next_action(true, 0, Some(4), true, 3, dir), Action::Serve(dir.join("3.ts")));
+        assert_eq!(
+            next_action(true, 0, Some(4), true, 3, dir),
+            Action::Serve(dir.join("3.ts"))
+        );
         // chasing a nearby missing segment on a live job → keep waiting
-        assert_eq!(next_action(true, 0, Some(2), true, 3, dir), Action::KeepWaiting);
-        assert_eq!(next_action(true, 0, Some(2), true, 4, dir), Action::KeepWaiting); // produced+REOPEN_AHEAD
+        assert_eq!(
+            next_action(true, 0, Some(2), true, 3, dir),
+            Action::KeepWaiting
+        );
+        assert_eq!(
+            next_action(true, 0, Some(2), true, 4, dir),
+            Action::KeepWaiting
+        ); // produced+REOPEN_AHEAD
         // too far ahead → restart (reopen at n)
         assert_eq!(next_action(true, 0, Some(2), true, 5, dir), Action::Restart);
         // backward jump below the run's start → restart (a linear stream cannot rewind)
         assert_eq!(next_action(true, 4, None, true, 1, dir), Action::Restart);
         // …but a segment the csv already lists is served even below the frontier
         // (stale-csv misses are caught by the existence check in segment())
-        assert_eq!(next_action(true, 4, Some(6), true, 1, dir), Action::Serve(dir.join("1.ts")));
+        assert_eq!(
+            next_action(true, 4, Some(6), true, 1, dir),
+            Action::Serve(dir.join("1.ts"))
+        );
         // producer died without delivering → fail (never an endless wait)
-        assert!(matches!(next_action(true, 0, Some(2), false, 3, dir), Action::Fail(_)));
+        assert!(matches!(
+            next_action(true, 0, Some(2), false, 3, dir),
+            Action::Fail(_)
+        ));
         // nothing produced yet, live job → keep waiting
-        assert_eq!(next_action(true, 2, None, true, 2, dir), Action::KeepWaiting);
+        assert_eq!(
+            next_action(true, 2, None, true, 2, dir),
+            Action::KeepWaiting
+        );
     }
 
     // ----- full pipeline against a loopback fake appliance (needs ffmpeg) -----
@@ -826,7 +950,11 @@ mod tests {
         closes: AtomicUsize,
     }
 
-    fn spawn_echo(rx: std::sync::mpsc::Receiver<Vec<u8>>, tx: std::sync::mpsc::Sender<Vec<u8>>, state: Arc<EchoState>) {
+    fn spawn_echo(
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        tx: std::sync::mpsc::Sender<Vec<u8>>,
+        state: Arc<EchoState>,
+    ) {
         std::thread::Builder::new()
             .name("nasjelly-echo-daemon".into())
             .spawn(move || {
@@ -837,7 +965,10 @@ mod tests {
                     // STAT ticker keeps the credit ledger alive
                     if let Ok(stat) = enc.push(
                         FrameType::Stat,
-                        &nasjelly_tc_proto::flow::StatPayload { free_input_bytes: 4 * 1024 * 1024 }.encode(),
+                        &nasjelly_tc_proto::flow::StatPayload {
+                            free_input_bytes: 4 * 1024 * 1024,
+                        }
+                        .encode(),
                     ) {
                         if tx.send(stat).is_err() {
                             return;
@@ -852,26 +983,35 @@ mod tests {
                                     Ok(Some(f)) => match f.ty {
                                         FrameType::CtrlReq => {
                                             let v: serde_json::Value =
-                                                serde_json::from_slice(&f.payload).unwrap_or_default();
+                                                serde_json::from_slice(&f.payload)
+                                                    .unwrap_or_default();
                                             let resp = match v.get("cmd").and_then(|c| c.as_str()) {
                                                 Some("close") => {
-                                                    state.closes.fetch_add(1, AtomicOrdering::Relaxed);
+                                                    state
+                                                        .closes
+                                                        .fetch_add(1, AtomicOrdering::Relaxed);
                                                     r#"{"ok":true}"#
                                                 }
                                                 Some("open") => {
-                                                    state.opens.fetch_add(1, AtomicOrdering::Relaxed);
+                                                    state
+                                                        .opens
+                                                        .fetch_add(1, AtomicOrdering::Relaxed);
                                                     r#"{"ok":true,"resp":"opened"}"#
                                                 }
                                                 _ => r#"{"ok":true}"#,
                                             };
-                                            if let Ok(frame) = enc.push(FrameType::CtrlResp, resp.as_bytes()) {
+                                            if let Ok(frame) =
+                                                enc.push(FrameType::CtrlResp, resp.as_bytes())
+                                            {
                                                 if tx.send(frame).is_err() {
                                                     return;
                                                 }
                                             }
                                         }
                                         FrameType::DataIn => {
-                                            if let Ok(frame) = enc.push(FrameType::DataOut, &f.payload) {
+                                            if let Ok(frame) =
+                                                enc.push(FrameType::DataOut, &f.payload)
+                                            {
                                                 if tx.send(frame).is_err() {
                                                     return;
                                                 }
@@ -901,20 +1041,30 @@ mod tests {
 
     impl usb_dev::WritePipe for EchoWrite {
         fn write_bulk(&mut self, data: &[u8]) -> Result<(), usb_dev::TransportError> {
-            self.0.send(data.to_vec()).map_err(|_| usb_dev::TransportError::Disconnected)
+            self.0
+                .send(data.to_vec())
+                .map_err(|_| usb_dev::TransportError::Disconnected)
         }
     }
 
     impl usb_dev::ReadPipe for EchoRead {
-        fn read_bulk(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, usb_dev::TransportError> {
+        fn read_bulk(
+            &mut self,
+            buf: &mut [u8],
+            timeout: Duration,
+        ) -> Result<usize, usb_dev::TransportError> {
             match self.0.recv_timeout(timeout) {
                 Ok(chunk) => {
                     assert!(chunk.len() <= buf.len());
                     buf[..chunk.len()].copy_from_slice(&chunk);
                     Ok(chunk.len())
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(usb_dev::TransportError::Timeout),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(usb_dev::TransportError::Disconnected),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(usb_dev::TransportError::Timeout)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(usb_dev::TransportError::Disconnected)
+                }
             }
         }
     }
@@ -930,7 +1080,10 @@ mod tests {
     }
 
     fn echo_backend(dir_root: &Path) -> (UsbBackend, Arc<EchoState>) {
-        let state = Arc::new(EchoState { opens: AtomicUsize::new(0), closes: AtomicUsize::new(0) });
+        let state = Arc::new(EchoState {
+            opens: AtomicUsize::new(0),
+            closes: AtomicUsize::new(0),
+        });
         let (h2d_tx, h2d_rx) = std::sync::mpsc::channel();
         let (d2h_tx, d2h_rx) = std::sync::mpsc::channel();
         spawn_echo(h2d_rx, d2h_tx, Arc::clone(&state));
@@ -955,18 +1108,35 @@ mod tests {
             eprintln!("skipping: no ffmpeg on PATH");
             return;
         }
-        let root = std::env::temp_dir().join(format!("nasjelly-usb-backend-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("nasjelly-usb-backend-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let src = root.join("sample.mkv");
         // 8 s @ 25 fps, keyframe every second ⇒ segment plan [(0,6),(6,8)]
         let generated = std::process::Command::new("ffmpeg")
             .args([
-                "-y", "-v", "error",
-                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=8",
-                "-f", "lavfi", "-i", "sine=duration=8",
-                "-c:v", "libx264", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
-                "-c:a", "aac",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=25:duration=8",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=8",
+                "-c:v",
+                "libx264",
+                "-g",
+                "25",
+                "-keyint_min",
+                "25",
+                "-sc_threshold",
+                "0",
+                "-c:a",
+                "aac",
             ])
             .arg(&src)
             .status();
@@ -990,7 +1160,10 @@ mod tests {
             size,
             duration_secs: 8.0,
             segments: &segs,
-            profile: CodecProfile { video: "h264".into(), ..Default::default() },
+            profile: CodecProfile {
+                video: "h264".into(),
+                ..Default::default()
+            },
         };
         // Segment 0: start the job, wait for the segmented remux to deliver it.
         let f0 = tokio::time::timeout(Duration::from_secs(90), backend.segment(&job, 0))
@@ -1006,7 +1179,11 @@ mod tests {
             .expect("segment 1 timed out")
             .expect("segment 1 failed");
         assert!(f1.exists() && std::fs::metadata(&f1).unwrap().len() > 0);
-        assert_eq!(echo.opens.load(AtomicOrdering::Relaxed), opens_before, "linear continuation must not reopen");
+        assert_eq!(
+            echo.opens.load(AtomicOrdering::Relaxed),
+            opens_before,
+            "linear continuation must not reopen"
+        );
 
         // A different job key replaces the running one (fresh appliance session).
         let job2 = UsbJob {
@@ -1015,7 +1192,10 @@ mod tests {
             size,
             duration_secs: 8.0,
             segments: &segs,
-            profile: CodecProfile { video: "h264".into(), ..Default::default() },
+            profile: CodecProfile {
+                video: "h264".into(),
+                ..Default::default()
+            },
         };
         let _ = tokio::time::timeout(Duration::from_secs(90), backend.segment(&job2, 0)).await;
         assert!(
@@ -1050,6 +1230,11 @@ mod tests {
     }
 
     fn empty_info() -> MediaInfo {
-        MediaInfo { duration_secs: 0.0, bit_rate: None, size: 0, streams: vec![] }
+        MediaInfo {
+            duration_secs: 0.0,
+            bit_rate: None,
+            size: 0,
+            streams: vec![],
+        }
     }
 }
