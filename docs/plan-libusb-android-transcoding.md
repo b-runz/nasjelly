@@ -364,6 +364,11 @@ outside `device/`; add to `configs/channels.cfg` visibility as needed):
 | G4 | H3 | nasjelly plays a 1080p HEVC source through the appliance end-to-end (HLS or direct), client startup < 5 s |
 | G5 | H4 | Kill daemon mid-stream → host recovers via fallback without crash |
 
+**Gate G2 (D2) extension from §11.7**: the encoder proof must additionally answer
+"does venus-dec on lito decode HEVC **Main10** (yuv420p10le)?" and "does venus-enc
+accept/emit 10-bit, or must the pipeline convert 10→8-bit before encode?" — the
+Contact test file is Main10.
+
 ### 11.6 Suggested commit/branch layout
 
 - `nasjelly`: keep `plan/libusb-android-transcoding` for the spec; implementation on
@@ -379,36 +384,48 @@ outside `device/`; add to `configs/channels.cfg` visibility as needed):
 End-to-end acceptance run once H3 lands: play a real feature film from the NAS
 through the appliance on the Pixel 5. This is the practical form of gate G4.
 
-**Prerequisites (as of 2026-12-22):**
+**Prerequisites:**
 
-- Pixel 5 (serial `0A211FDD4001BN`, the H5/H6 test unit) is **attached in fastboot**.
-  The appliance test needs it **booted into pmOS** instead: `fastboot boot`/flash the
-  latest `postmarket-pixel5` image, or let it boot its pmOS slot, then re-attach over
+- Pixel 5 (serial `0A211FDD4001BN`, the H5/H6 test unit) is **attached in fastboot**
+  (verified 2026-12-28). The appliance test needs it **booted into pmOS** instead:
+  `fastboot boot`/flash the latest `postmarket-pixel5` image, then re-attach over
   data USB (not the fastboot port path) to the nasjelly host.
-- NAS reachable: `ssh nas` (10.0.0.49, user `admin`) — *was unreachable
-  ("no route to host") at spec time; verify with `ssh nas 'echo ok'` before starting.*
-- Movie present: locate it first —
-  `ssh nas 'ls -la /share/Downloads/ | grep -i contact'` (record the exact path and
-  container/codec in the evidence log).
+- NAS reachable via Tailscale: `ssh nas` → `ts-119-spike-1` (user `admin`, key
+  `~/.ssh/id_ed25519_ts_brj_one`) — **verified working 2026-12-28**.
+- **Test source (verified 2026-12-28)**, note the path is `/share/Download` (no "s"):
+
+  ```
+  /share/Download/Contact (1997) (1080p BluRay x265 HEVC 10bit DTS 5.1 Qman) [UTR]/Contact (1997).1080p.BluRay.10-bit.x265.DTS.5.1 Qman[UTR].mkv
+  ```
+
+  Probed via `/opt/bin/ffprobe` on the NAS (no `ffprobe` on PATH there):
+
+  | Property | Value | Consequence for the appliance |
+  |---|---|---|
+  | Video | HEVC Main10 (`profile=2`), 1920×800 (2.35:1 scope), `yuv420p10le` | **10-bit decode must be proven at G2**, not just 8-bit |
+  | Audio 0 | DTS (profile 60 → DTS-HD family) 5.1 | Alpine ffmpeg typically lacks DTS decoding → appliance must **transcode audio to AAC** (or host extracts/passes through); DTS-HD MA passthrough is out of scope |
+  | Audio 1–3 | AC3 5.1/2.0 tracks | secondary; pick main track by language/index, document choice |
+  | Subtitles | PGS (bitmap) in-mux + external `.srt` alongside the mkv | don't burn PGS; serve the external SRT via nasjelly's existing subtitle path (`vtt.rs`) |
+  | Duration / bitrate | 8981 s (~2 h 30 m), ~9.7 Mbps total | full-film sustained-load run; file is 10.9 GB — stream, never copy to the phone |
 
 **Steps:**
 
-1. **Probe the source** (via nasjelly's probe or ffprobe on the NAS path, e.g.
-   `ssh nas ffprobe '/share/Downloads/<contact file>'`, or through the nasjelly
-   library): note codec (expect HEVC or H.264, possibly 1080p+), audio, duration.
-   Record in evidence.
+1. **Probe the source**: already done above — copy the table into the H8 evidence
+   log; re-verify path exists with
+   `ssh nas "ls '/share/Download/Contact (1997)*'"` if the library moves it.
 2. **Confirm device in pmOS**: `adb`-free check — SSH to the phone over its usb0
    RNDIS address (`ssh mainline@172.16.42.x`), `v4l2-ctl --list-devices` shows both
    Venus nodes, `nasjelly-tcd` running, gadget `g-tc` bound (`ls
    /sys/kernel/config/usb_gadget`).
 3. **Direct appliance test (bypass UI)**: from the host, run the nasjelly test hook
-   (`cargo run --features … -- usb-transcode-test /share/Downloads/<contact file>`
-   or equivalent debug subcommand added in H3) pointing at the NAS path through the
-   nasjelly library/HTTP endpoint. Verify:
+   (`cargo run --features … -- usb-transcode-test '<contact mkv path on NAS>'`
+   or equivalent debug subcommand added in H3). Verify:
    - playback session starts, frames flow within the G4 startup budget (< 5 s),
-   - `nasjelly-tcd` logs show venus dec+enc active (no SW fallback),
+   - `nasjelly-tcd` logs show venus dec+enc active (no SW fallback) **on the 10-bit
+     HEVC stream**, audio transcode to AAC active (DTS not decodable on-device),
    - a client (browser/VLC) plays the repackaged stream without stalls for ≥ 5 min
-     mid-film (seek test: jump ±10 min, must recover).
+     mid-film (seek test: jump ±10 min, must recover),
+   - external SRT served alongside (PGS not burned).
 4. **Failover check (G5)**: `kill -9` the daemon on the phone mid-playback → client
    must not hard-crash; host logs the degraded-device event and falls back
    (local transcode or direct play per config).
@@ -418,10 +435,13 @@ through the appliance on the Pixel 5. This is the practical form of gate G4.
 
 **Notes:**
 
-- If the NAS mount/path differs at test time, the only change is the source path in
-  step 1/3 — the spec intentionally has no hardcoded filename.
+- If venus 10-bit HEVC decode fails at G2 (venus supports Main10 on some targets but
+  lito must be verified), the fallback order is: (a) 10-bit decode + 8-bit encode is
+  still a valid transcode win if only the *encoder* lacks 10-bit; (b) if the decoder
+  lacks Main10, test with an 8-bit HEVC title first and file the 10-bit gap as an
+  upstream issue — do not block G4 on it, document the substitution.
 - Keep the film local to the NAS: the phone never stores it; the host streams it
   through the appliance, matching the production topology.
-- Battery/thermal: run plugged in; a full 2h+ film at 1080p transcode is a sustained
-  load — note surface temp and any throttling in the evidence (feeds the M3
-  thermal-aware scheduling work).
+- Battery/thermal: run plugged in; a 2.5 h film at 1080p10bit transcode is a
+  sustained load — note surface temp and any throttling in the evidence (feeds the
+  M3 thermal-aware scheduling work).
