@@ -299,15 +299,26 @@ async fn run_usb_transcode_test(cfg_path: &Path, source: &Path) {
             }
             sent += n as u64;
         }
-        // Best-effort teardown; H4 turns this into graceful failover.
+        // Signal end-of-input (EOD). The daemon then lets the engine finalize
+        // and drains output until the session finishes naturally (its TEOD
+        // closes the output stream and ends `drain`). CRITICAL: do NOT drop
+        // the session before that completes — Drop fire-and-forgets a CTRL
+        // close, and the daemon kills the engine immediately, so ffmpeg dies
+        // mid-flush and zero output ever reaches us.
         if let Err(e) = session.finish().await {
             eprintln!("finish failed: {e}");
         }
-        drop(session);
-        let received = match tokio::time::timeout(std::time::Duration::from_secs(10), drain).await {
+        let received = match tokio::time::timeout(std::time::Duration::from_secs(30), drain).await {
             Ok(Ok(n)) => n,
             _ => 0,
         };
+        // Graceful teardown BEFORE exit: a bare drop fire-and-forgets the CTRL
+        // close and the process-exit race loses it — the daemon keeps the
+        // session alive and the next open is refused "busy". close() performs
+        // the same exchange but waits (bounded) for the ack.
+        if let Err(e) = session.close().await {
+            eprintln!("close failed (device session may leak): {e}");
+        }
 
         println!(
             "pushed {} KiB, received {} KiB of transcoded output in {:.1}s",

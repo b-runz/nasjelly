@@ -1382,11 +1382,14 @@ fn open_appliance_io(
 ) -> Result<(Box<dyn WritePipe>, Box<dyn ReadPipe>), TransportError> {
     let handle = Arc::new(device.open().map_err(io_err)?);
     // Select the gadget's configuration (single-config composites: config 1).
-    let cfg_num = device
-        .active_config_descriptor()
-        .map(|c| c.number())
-        .unwrap_or(1);
-    handle.set_active_configuration(cfg_num).map_err(io_err)?;
+    // On a composite that is already configured and has kernel drivers bound
+    // (NCM/ACM), calling set_active_configuration() again fails with EBUSY.
+    // Only set it when the device is unconfigured or on a different config.
+    let active_cfg = device.active_config_descriptor().ok().map(|c| c.number());
+    let cfg_num = active_cfg.unwrap_or(1);
+    if active_cfg != Some(cfg_num) {
+        handle.set_active_configuration(cfg_num).map_err(io_err)?;
+    }
 
     // Pick OUR function's interface (H3a composite hardening): the gadget bundles
     // other functions next to ffs.tc — notably the RNDIS rescue path, which also
