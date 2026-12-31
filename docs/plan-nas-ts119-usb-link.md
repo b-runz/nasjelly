@@ -481,3 +481,16 @@ daemon's ≤4 KiB slice discipline host-side (Session::write currently splits
    disabled; matters only if A6 exercises Roku discovery).
 5. R5: phone remains bus-powered off the NAS (2 mA reported) — charge before
    H-b/soak-length runs.
+
+**Gadget dev-pass handoff written** (owner plugs the phone into the dev PC
+for implementation + testing there): see
+`postmarket-pixel5/docs/DEV-PASS-2026-12-31-gadget-gaps.md` — findings F1–F7
+mapped to tcd/gadget source lines (input-fmt forced `mpegts` ⇒ the MKV
+full-path gap; hardcoded stale caps `audio_decode` literal vs the pinned
+engine's real DTS capability; open-path timeout contract; instability-window
+division of responsibility; `TCD_MODE=echo` procedure for formal GN2; D1
+VID/PID pin pointers; tier-2 readiness checks), plus dev-loop mechanics
+(triage rebuild recipe, push/restart commands, USB-reenumeration warning)
+and a regression matrix with the verified-good baselines. The two functional
+gaps were root-caused in source, not just observed: `nasjelly-tcd.c:151/164`
+(`-f mpegts` forcing) and `:535` (caps literal).
