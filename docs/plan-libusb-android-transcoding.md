@@ -605,6 +605,10 @@ dated result row; anything unverified stays default-deny.
 | 2026-12-31 | contact-prefix.ts (~20 s window) | raw-MKV control | 8192 / 0 | 0.7 s | appliance contract is TS input; Matroska bytes yield nothing |
 | 2026-12-31 | contact-prefix.ts | tier-2 full (placeholder profile 1920x1080@30) | 8192 / 5538 | 6.0 s | HEVC10 soft-decode → venus h264; DTS→AAC stereo default |
 | 2026-12-31 | contact-prefix.ts | tier-2 full + AC3 override (r6 candidate binary) | 8192 / 6322 | 5.5 s | argv-proven `-c:a ac3 -ac 6` effective; natural finish rx=130 tx=221 |
+| 2026-12-31 | contact-prefix.ts (harness re-run, production image after the P0 ladder commits) | transport+daemon sanity | 8192 / 5487 | 5.9 s | `usb-transcode-test` green: gadget 1d6b:0104 autodiscovered via `[usb_device] candidates` (needed the lsusb-bare-hex parse fix, ebc778f, + host udev rule `99-nasjelly-appliance.rules` for 1d6b:0104) |
+| 2026-12-31 | hevc10-aac.ts (40 s, HEVC Main10 1920x816 + AAC LC 5.1, TS) | **first ladder run** (`[client] ladder = true`) | ~20137 / 2004 (seg0) | seg0 2.6 s, seg1 0.02 s | decision `Transcode { audio: Copy, video_backend: Appliance }` (caps: hevc dec + h264 enc); segment ffprobes **H.264 High 8-bit 1920x832 + AAC LC 5.1** — 10→8-bit conversion happened on the device; seg1 served from the running job (chase-ahead); G4 shape through the new `VideoBackend=appliance` wiring |
+| 2026-12-31 | butterfly-effect.mkv prefix (x264 High + DTS 5.1) | tier-1 on real hardware (**GL4**) | — / 9696 (seg0) | 0.7 s | device is caps@0.1 (no `video_copy`/`audio_encoders`) → decision `Remux { Ac3{6}, audio_backend: Local }` silently; local execution delivered h264-copy + AC3 5.1; appliance untouched |
+| 2026-12-31 | adrift-in-tokyo.mkv (x264 High + AAC 2.0, mkv) | tier-0 | — | — | `DirectPlay` (matrix + live profile both pass) |
 
 Target after P1: a tier-1 row demonstrating ≥5× reduction in BOTH directions
 for the same window, with device CPU idling compared to the rows above.
@@ -618,7 +622,11 @@ for the same window, with device CPU idling compared to the rows above.
   **LANDED** on `feat/usb-transcode` (three commits: probe fields →
   `matrix.rs` + `[client]` config → ladder + GL2 + API wiring). GL2 green;
   the ladder sits behind `[client] ladder = false` (default) until GL3
-  validates it on the physical Roku. Known P0 boundaries (by design): tier-1
+  validates it on the physical Roku. **Real-hardware check 2026-12-31**
+  (Pixel 5, production image, §12.8 rows): tiers 0/1/2 decided correctly
+  against the live caps@0.1 device, tier-2 segments served through
+  `UsbBackend` end-to-end, GL4 degradation observed live. Known P0
+  boundaries (by design): tier-1
   appliance *execution* and per-session metrics land with P2; tier-2 DTS-audio
   negotiation waits for daemon r7 (§12.4/P1); mid-stream failover stays H4.
 - **P1 (device + harness)**: daemon r7 (caps@0.2 + copy branch + validation;
