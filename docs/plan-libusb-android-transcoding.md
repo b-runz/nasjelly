@@ -445,3 +445,197 @@ through the appliance on the Pixel 5. This is the practical form of gate G4.
 - Battery/thermal: run plugged in; a 2.5 h film at 1080p10bit transcode is a
   sustained load — note surface temp and any throttling in the evidence (feeds the
   M3 thermal-aware scheduling work).
+
+## 12. Playback ladder: copy-first routing + audio-only offload (Roku-targeted)
+
+Status: design, 2026-12-31 (normal-os session). Extends §11.4 H3/H4; makes the
+cheapest correct mode the default per playback request. Supersedes the old
+"this server never re-encodes video" stance: that predates the proven Venus
+path — the Contact-field-test shape (HEVC 10-bit + DTS 5.1 through
+`h264_v4l2m2m`) ran end-to-end green three times from cold boot on the
+production image on 2026-12-31 (see §12.8 evidence rows), so full transcode
+is a working bottom rung, not a hypothesis.
+
+### 12.1 What exists today (the seams we build on)
+
+- `playback::decide()` returns `Decision::{DirectPlay, Remux { audio:
+  Option<AudioOut>, reasons }, Unplayable { reasons }}`; `AudioOut` is already
+  `{Copy, Ac3{channels}, Aac{channels}}` — the audio-conversion VOCABULARY
+  exists end-to-end into the API response mapping (`api.rs`).
+- The Roku Jellyfin app posts its capabilities on every playbackinfo request;
+  `DeviceProfile` (direct_play_profiles / transcoding_profiles) is parsed live.
+- Gaps this plan closes:
+  1. `Unplayable` is a dead end where the proven appliance full-transcode
+     should route instead (tier 2 below).
+  2. `AudioOut` conversions have no execution backend selection (who converts:
+     appliance vs local ffmpeg) — tier 1 adds exactly that choice.
+  3. Profile matching is coarse (container + codec name strings only): no
+     bit-depth/profile/fps/channel-layout nuance, which is where Main10 and
+     DTS-HD actually live.
+  4. No per-session mode/metrics record — the measurement habit that caught
+     real bugs (arg-order overrides, input-contract mismatches) becomes
+     mandatory (§12.5, §12.8).
+
+### 12.2 Client truth: three layers, in precedence order
+
+1. **Live `DeviceProfile`** from the playbackinfo request (primary signal,
+   already wired). Necessary but not sufficient alone — the app's profile is
+   coarse (gap 3) — so layers 2/3 refine it.
+2. **Built-in conservative matrix** `roku-default` (data in code, optional
+   override file `[client] profile_file=`). Seed rows, ALL flagged
+   VERIFY-PER-MODEL until the §12.7 playbook runs on the physical unit:
+   - Video, direct-playable **through our TS-segment serving path**:
+     `h264` High/Main ≤1080p60 ✓ broad; `hevc` 8-bit Main — DENY by default
+     in HLS-TS (Roku HEVC-over-HLS is model-dependent and flaky; MP4-direct
+     differs); `hevc` Main10 — deny; `av1`/`vp9`/`mpeg2`/`mpeg4`/`xvid` —
+     deny → tier 2.
+   - Audio, directly playable: `aac` (LC, ≤5.1) ✓; `ac3` (≤5.1, ≤640k) ✓
+     (verify per model); `eac3` — partial, allow-with-verify; `mp3` ✓ legacy.
+     `dts`, `dts-hd`/`dts-ha`, `truehd`(+Atmos), `flac`, `dst`, `opus` —
+     deny. (Denying DTS-class audio is the entire point of tier 1.)
+   - Subtitles: external `.srt` passthrough ✓ (existing `StreamList.subs`);
+     embedded image-based (PGS) cannot render in this pipeline → policy knob
+     `pgs_policy ∈ {burn, drop}` (burn forces tier 2; see §12.3).
+3. **Roku ECP refinement (optional, P3)**: `GET http://<roku>/query/device-info`
+   yields model + software version → select a matrix variant per physical
+   device. Discovery-adjacent (`discovery.rs` already talks to the app);
+   deferred until the static matrix proves its limits.
+
+Matrix currency procedure: one short test clip per matrix cell, played on the
+real Roku, result recorded as a dated row in §12.8-style tables in this
+section's companion evidence log; default-deny wherever unverified.
+
+### 12.3 The ladder (per playback request, per selected audio track)
+
+```
+mode :=
+  video_direct_ok(v, client) && audio_direct_ok(a, client)
+      -> tier 0 DIRECT:  DirectPlay, or Remux-to-TS copy when the container
+         needs HLS shaping. No appliance, no transcode CPU.
+  video_direct_ok(v, client)                     <- audio NOT ok
+      -> tier 1 AUDIO-OFFLOAD:
+         Remux { audio: Some(AudioOut::<target per matrix, e.g. Ac3{6}>) }
+         conversion backend order: appliance (profile video="copy")
+         -> local ffmpeg audio-only on failure (§12.6).
+  otherwise
+      -> tier 2 FULL TRANSCODE: appliance h264_v4l2m2m path (the proven G4
+         route) ± audio; fallback_local per config; Unplayable only when no
+         appliance AND local disabled.
+```
+
+- **Track selection**: explicit `audiostreamindex` wins; else the first audio
+  track that is directly playable at the same language/class; else the
+  default/primary track gets converted. Contact-1997 illustration: DTS primary
+  → tier 1 (DTS→AC3 5.1); picking an AC3 commentary → tier 0 eligibility.
+- **Subtitle burn-in requirement ⇒ tier 2** (the burn filter lives in the
+  video re-encode); `pgs_policy=drop` keeps tier 0/1 possible without them.
+- **Lossless/object-audio flattening** encoded per matrix row (e.g. DTS-HD MA
+  → AC3 core-path; TrueHD → AC3/EAC3 depending on client row) — product
+  decision, recorded, not improvised per session.
+- `reasons` grows a decision-trace (e.g. `["AudioCodecNotSupported:dts",
+  "matrix:roku-default-2026Q1", "target:ac3-5.1"]`) and is logged per session.
+
+### 12.4 Wire protocol & daemon changes (additive v1.1; ships as nasjelly-tcd r7)
+
+- Caps JSON additions (schema marker → `caps@0.2`): `"video_copy": true`,
+  `audio_encoders: ["aac","ac3"]`, max audio channels/bitrate. Host uses the
+  appliance for tier 1 ONLY when advertised; older daemons (r5/r6) degrade to
+  tier-1-local or tier-2 gracefully — no protocol errors either way (gate GL4).
+- Profile: `video: "copy"` becomes legal → engine argv swaps
+  `-c:v h264_v4l2m2m -pix_fmt nv12 -b:v … -s … -r …` for `-c:v copy`; the
+  audio block is unchanged; `TCD_EXTRA_ARGS` still appends LAST and overrides
+  (r6 semantics preserved). Output framing stays fragmented Matroska on
+  `pipe:1` — the wire (DATA_IN/DATA_OUT/EOD frames) does not change shape.
+  DATA_IN may legally be an audio-only MPEG-TS slice; the `-f mpegts`
+  demuxer accepts it.
+- Daemon-side validation: unsupported audio target → clean EVENT error BEFORE
+  engine spawn (host falls back locally; no session leak, no watchdog noise).
+- Shipping discipline (two-track policy, unchanged): permanent fix lands in
+  the `postmarket-pixel5` aport (pkgrel bump) through the pmbootstrap
+  production chain; the native cross-build + scp recipe remains triage-only.
+
+### 12.5 Host execution mechanics
+
+- **Feeder**: for each segment window `[t0,t1)` of the SHARED keyframe plan
+  (existing `hls::Keyframes` machinery): audio-slice child
+  `ffmpeg -ss t0 -t (t1-t0) -i <src> -map 0:a:<N> -c copy -f mpegts pipe:` →
+  DATA_IN frames. Video bytes never cross USB in tier 1 — feeding the full
+  source with `-c:v copy` would still ship video and save nothing.
+- **Repack variant** (`repack_audio_args(dir, start_number)`): two inputs —
+  `-i <video_slice.ts> -i pipe:0` (appliance audio Matroska) `-c copy -map
+  0:v:0 -map 1:a:0 -sn -dn` into the SAME `-f segment -segment_format mpegts`
+  + csv-list contract clients already consume (the §conformance guarantee of
+  `usb_backend` holds verbatim for tier 1).
+- **Sync discipline**: audio frames decode standalone (no GOP coupling) and
+  video stays on its original keyframe alignment, so joins are glitch-light;
+  source PTS flows through the device chain unchanged. Tolerance spec: A/V
+  drift < 100 ms over 10 min (gate GL3). Teardown ordering follows the
+  hard-won rules: wait for natural finish, `close()` before exit (the harness
+  comments in `main.rs` are the canonical reference — EOD races and session
+  leaks both burned us once already).
+- **Per-session metrics (mandatory)**: mode, decision trace, bytes in/out per
+  direction, wall time, fallbacks used → one structured log line + rollup.
+  These numbers feed the evidence table (§12.8); a mode change without a
+  measured before/after is not considered landed.
+
+### 12.6 Failure & fallback (ties into H4 / gate G5)
+
+- Tier 1 appliance failure mid-stream → one retry → remaining ranges via local
+  audio transcode (trivial CPU; codec-parity output) → degradation logged.
+- Tier 2 appliance loss → existing `fallback_local` path (unchanged).
+- `max_sessions=1` serialization: tier-1 sessions are short and CPU-light, so
+  queuing impact is minor; fairness note only. Concurrency is out of scope.
+
+### 12.7 Gates (extend §11.5; G1–G5 numbering untouched)
+
+| Gate | Where | Criterion |
+|---|---|---|
+| GL1 | harness | audio-only mode on the Contact prefix: bytes_in ≈ audio-bitrate×window (vs the 8192 KiB full-path control), returned MKV ffprobes as the declared target (`ac3` 5.1 with `TCD_EXTRA_ARGS="-c:a ac3 -ac 6"`, `aac` by default), natural finish, stall-guard episodes ≤ baseline |
+| GL2 | unit | `decide()` matrix tests: Contact flagship expectations (DTS-primary → tier 1; AC3-track-selected → tier 0-eligible), Main10 → tier 2, PGS-burn → tier 2, caps-gating for old daemons |
+| GL3 | real Roku | tier-0 clip plays; tier-1 clip (HEVC+DTS→AC3) plays, drift < 100 ms/10 min across ≥3 segment joins, client startup < 5 s preserved (G4 spirit); tier-2 regression unchanged |
+| GL4 | compat | r5/r6 daemons: tier 1 falls back locally silently, tier 2 unaffected, zero protocol errors in logs |
+
+Verification playbook for matrix rows: per-cell short clip → physical Roku →
+dated result row; anything unverified stays default-deny.
+
+### 12.8 Evidence table (living; seeded from the 2026-12-31 normal-os session)
+
+| date | source | mode | KiB in / out | wall | notes |
+|---|---|---|---|---|---|
+| 2026-12-31 | contact-prefix.ts (~20 s window) | raw-MKV control | 8192 / 0 | 0.7 s | appliance contract is TS input; Matroska bytes yield nothing |
+| 2026-12-31 | contact-prefix.ts | tier-2 full (placeholder profile 1920x1080@30) | 8192 / 5538 | 6.0 s | HEVC10 soft-decode → venus h264; DTS→AAC stereo default |
+| 2026-12-31 | contact-prefix.ts | tier-2 full + AC3 override (r6 candidate binary) | 8192 / 6322 | 5.5 s | argv-proven `-c:a ac3 -ac 6` effective; natural finish rx=130 tx=221 |
+
+Target after P1: a tier-1 row demonstrating ≥5× reduction in BOTH directions
+for the same window, with device CPU idling compared to the rows above.
+
+### 12.9 Phasing
+
+- **P0 (host-only, no device work)**: probe.rs field extensions (video
+  profile/level/pix_fmt/avg_frame_rate; audio sample_rate/bit_rate/layout;
+  subtitle kind — all additive `Option`s), matrix data + config surface,
+  `decide()` ladder rewrite, `Unplayable`→tier-2 wiring behind a flag, GL2.
+- **P1 (device + harness)**: daemon r7 (caps@0.2 + copy branch + validation;
+  aport + triage cycle), harness audio-only mode, GL1.
+- **P2 (integration)**: audio-slice feeder + `repack_audio_args` + tier-1
+  execution + metrics logging, GL3 on the real Roku, GL4.
+- **P3 (optional)**: ECP model refinement (§12.2 layer 3), E-AC-3 and
+  text-subtitle track support, concurrency study.
+
+### 12.10 Owner decisions (defaults proposed)
+
+1. `pgs_policy` default: **burn** (intent-preserving, forces tier 2) vs drop —
+   propose burn, knob per client/folder.
+2. Tier-1 default audio target for 5.1 sources: **AC3 5.1** (matrix-clean,
+   demonstrated live 2026-12-31) vs AAC-stereo downmix for weak clients —
+   propose AC3, AAC as per-client downgrade row.
+3. HEVC-8-bit-in-TS stays **default-deny** until the per-model playbook runs
+   on the physical unit — propose yes.
+4. ECP refinement: **defer to P3** — propose yes.
+5. Matrix home: **built-in defaults + optional override file** — propose yes.
+
+### 12.11 Non-goals
+
+ABR multi-rendition laddering; AV1/VP9 anywhere; more than one concurrent
+appliance session; non-Roku client matrices beyond a generic class; seek
+redesign (dual-slicer range jumps land with the H3 seek-semantics work).
