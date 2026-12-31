@@ -1,0 +1,37 @@
+# QNAP TS-119 runtime config (plan-nas-ts119-usb-link §5.3).
+# Deployed under the persistent Download share: /share/HDA_DATA/Download
+# (.nasjelly subdirectory — dot entries are hidden from the library listing).
+# Everything outside /share/Download is wiped on reboot, so binaries, config,
+# logs and transcode tmp all live there.
+# Tool paths reflect the gated R1/R2 escalations that fired on 2026-12-31:
+# the NAS ffmpeg 2.8.5 rejects nasjelly's segment dialect (no automatic
+# h264_mp4toannexb for mpegts copy) and no ffprobe exists on the system —
+# both replaced by the static armv5te-musl builds (b-runz FFmpeg fork
+# 6c6975f92d) deployed to bin/.
+username = "brj"
+password = "testpw"
+port = 18099
+ffmpeg = "/share/HDA_DATA/Download/.nasjelly/bin/ffmpeg-static"
+ffprobe = "/share/HDA_DATA/Download/.nasjelly/bin/ffprobe-static"
+transcode_dir = "/share/HDA_DATA/Download/.nasjelly/tmp"
+
+[usb_device]
+enable = true
+# D1 PINNED (dev-pass 2026-12-31 F6): the phone pins 1234:0001 at every boot
+# (nasjelly-gadget.sh step 2b) and deviceinfo carries it for shipped images.
+# The gadget default 1d6b:0104 stays listed until the phone has rebooted onto
+# the pinned identity (campaign R7 transition); candidates are tried in order.
+candidates = ["1234:0001", "1d6b:0104"]
+require_vendor_class = true
+max_sessions = 1
+fallback_local = true
+
+[client]
+ladder = true
+
+# Movie library = Transmission's download dir (the service matches
+# transmission: download-dir is /share/HDA_DATA/Download/). Dot-directories
+# are skipped by the listing, so .nasjelly itself stays invisible.
+[[folders]]
+name = "Movies"
+path = "/share/HDA_DATA/Download"

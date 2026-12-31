@@ -1,0 +1,29 @@
+# configs/qnap-toolchain.versions — pinning of the QNAP TS-119 cross-build
+# inputs (pyenv-style philosophy borrowed from postmarket-pixel5's
+# configs/toolchain.versions: exact versions + hashes, deliberate bumps only).
+#
+# WHY: the TS-119 binary must stay bit-reproducible against a known-good
+# toolchain era; silent bumps of musl headers or the UAPI kernel checkout can
+# change ABI surface (usbfs ioctls, stat layouts) without any crate moving.
+#
+# Intentional bump procedure: edit here -> rebuild sysroot (idempotent script
+# verifies hashes) -> rerun scripts/build-qnap.sh -> re-verify on device.
+# Nothing else moves.
+
+# musl source tarball (official release; SHA256 cross-checked against the
+# Alpine distfiles mirror on 2026-12-31):
+musl.tarball=https://musl.libc.org/releases/musl-1.2.6.tar.gz
+musl.sha256=d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
+# Same 1.2.x line as rustup's bundled armv5te-unknown-linux-musleabi objects
+# (rustc 1.101 self-contained libc.a) — risk R3.
+
+# THE kernel checkout for userspace UAPI headers (custody rule: the submodule
+# in postmarket-pixel5/kernel/linux is the one kernel; headers come from its
+# own `make ARCH=arm headers_install`, never from raw uapi copies):
+kernel.submodule=postmarket-pixel5/kernel/linux
+kernel.commit=1afdfe0ab03e5c4251186bb0f47ff861a5a9dd02
+
+# Host toolchain era verified for this build (2026-12-31):
+host.clang=23.1.7
+host.rustc=1.101
+host.llvm-binutils=llvm-ar/llvm-ranlib/ld.lld (Arch)

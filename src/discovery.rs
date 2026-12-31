@@ -21,12 +21,16 @@ pub async fn run(port: u16, server_id: String, server_name: String) {
     };
     let mut buf = [0u8; 1024];
     loop {
-        let Ok((n, peer)) = sock.recv_from(&mut buf).await else { continue };
+        let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+            continue;
+        };
         let msg = String::from_utf8_lossy(&buf[..n]).to_lowercase();
         if !msg.contains("who is jellyfinserver") {
             continue;
         }
-        let Some(ip) = local_ip_towards(peer) else { continue };
+        let Some(ip) = local_ip_towards(peer) else {
+            continue;
+        };
         let reply = json!({
             "Address": format!("http://{ip}:{port}"),
             "Id": server_id,

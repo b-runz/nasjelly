@@ -3,10 +3,21 @@ name = "nasjelly"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["proto"]
+resolver = "3"
+
 [dependencies]
 axum = "0.8"
+bytes = "1"
+futures-core = "0.3"
 libc = "0.2"
 md-5 = "0.10"
+nasjelly-tc-proto = { version = "0.1.0", path = "proto" }
+# Vendored unconditionally (plan-nas-ts119-usb-link §3): identical libusb
+# (1.0.27 via libusb1-sys 0.7.0) everywhere beats distro-version variance.
+# Rollback = drop the feature from this line.
+rusb = { version = "0.9", optional = true, features = ["vendored"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
@@ -14,6 +25,13 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
+
+[features]
+default = ["usb"]
+# libusb-backed USB appliance transport (spec §5 / step H1). The QNAP static
+# musl build compiles this in too: libusb is vendored inside libusb1-sys and
+# cross-compiled against the pinned musl sysroot (scripts/build-qnap.sh).
+usb = ["dep:rusb"]
 
 [profile.release]
 opt-level = "s"

@@ -98,7 +98,12 @@ pub fn job_args(
         a.extend(["-ss".into(), format!("{seek:.3}")]);
     }
     a.extend(["-i".into(), path.to_string_lossy().into_owned()]);
-    a.extend(["-map".into(), format!("0:{video_index}"), "-c:v".into(), "copy".into()]);
+    a.extend([
+        "-map".into(),
+        format!("0:{video_index}"),
+        "-c:v".into(),
+        "copy".into(),
+    ]);
     if let Some((index, out)) = audio {
         a.extend(["-map".into(), format!("0:{index}")]);
         match out {
@@ -109,7 +114,11 @@ pub fn job_args(
                 "-ac".into(),
                 channels.to_string(),
                 "-b:a".into(),
-                if *channels > 2 { "448k".into() } else { "192k".into() },
+                if *channels > 2 {
+                    "448k".into()
+                } else {
+                    "192k".into()
+                },
             ]),
             AudioOut::Aac { channels } => a.extend([
                 "-c:a".into(),
@@ -126,7 +135,12 @@ pub fn job_args(
         // place output on the source timeline so segments after a re-seek line up
         a.extend(["-output_ts_offset".into(), format!("{seek:.3}")]);
     }
-    a.extend(["-f".into(), "segment".into(), "-segment_format".into(), "mpegts".into()]);
+    a.extend([
+        "-f".into(),
+        "segment".into(),
+        "-segment_format".into(),
+        "mpegts".into(),
+    ]);
     let times = split_times(segments, keyframes, first);
     if !times.is_empty() {
         let list: Vec<String> = times.iter().map(|t| format!("{t:.3}")).collect();
@@ -248,10 +262,20 @@ impl Transcoder {
     }
 
     fn start(&self, spec: &JobSpec, first: usize) -> std::io::Result<Job> {
-        let dir = self.base.join(format!("{}-{first}", crate::library::hash_id(&spec.key)));
+        let dir = self
+            .base
+            .join(format!("{}-{first}", crate::library::hash_id(&spec.key)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let args = job_args(spec.path, spec.segments, spec.keyframes, first, spec.video_index, spec.audio, &dir);
+        let args = job_args(
+            spec.path,
+            spec.segments,
+            spec.keyframes,
+            first,
+            spec.video_index,
+            spec.audio,
+            &dir,
+        );
         println!("transcode: {} from segment {first}", spec.path.display());
         let child = tokio::process::Command::new(&self.ffmpeg)
             .args(&args)
@@ -292,7 +316,11 @@ impl Transcoder {
                             }
                             return Ok(j.dir.join(format!("{n}.ts")));
                         }
-                        let produced = finished.iter().copied().max().unwrap_or(j.first.saturating_sub(1));
+                        let produced = finished
+                            .iter()
+                            .copied()
+                            .max()
+                            .unwrap_or(j.first.saturating_sub(1));
                         let running = matches!(j.child.try_wait(), Ok(None));
                         let soon = n >= j.first && n <= produced + 2;
                         if soon && !running {
@@ -316,7 +344,10 @@ impl Transcoder {
                     if let Some(mut old) = guard.take() {
                         old.stop();
                     }
-                    *guard = Some(self.start(spec, n).map_err(|e| format!("cannot start ffmpeg: {e}"))?);
+                    *guard = Some(
+                        self.start(spec, n)
+                            .map_err(|e| format!("cannot start ffmpeg: {e}"))?,
+                    );
                 }
             }
             if Instant::now() > deadline {
@@ -354,13 +385,25 @@ impl Keyframes {
             kf = self.scan(path).await;
         }
         let kf = Arc::new(kf);
-        self.cache.lock().unwrap().insert(path.to_path_buf(), kf.clone());
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), kf.clone());
         kf
     }
 
     async fn scan(&self, path: &Path) -> Option<Vec<f64>> {
         let out = Command::new(&self.ffprobe)
-            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"])
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time,flags",
+                "-of",
+                "csv=p=0",
+            ])
             .arg(path)
             .stdin(std::process::Stdio::null())
             .output()
@@ -407,7 +450,10 @@ mod tests {
 
     #[test]
     fn fixed_segments_cover_duration() {
-        assert_eq!(fixed_segments(13.0, 6.0), vec![(0.0, 6.0), (6.0, 12.0), (12.0, 13.0)]);
+        assert_eq!(
+            fixed_segments(13.0, 6.0),
+            vec![(0.0, 6.0), (6.0, 12.0), (12.0, 13.0)]
+        );
     }
 
     #[test]
@@ -437,7 +483,15 @@ mod tests {
     fn job_args_seek_and_convert_audio() {
         let kf = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0];
         let segs = plan_segments(&kf, 15.0, 6.0);
-        let a = job_args(Path::new("/x.mkv"), &segs, Some(&kf), 1, 0, Some((1, &AudioOut::Ac3 { channels: 6 })), Path::new("/t"));
+        let a = job_args(
+            Path::new("/x.mkv"),
+            &segs,
+            Some(&kf),
+            1,
+            0,
+            Some((1, &AudioOut::Ac3 { channels: 6 })),
+            Path::new("/t"),
+        );
         let s = a.join(" ");
         assert!(s.contains("-ss 6.135 -i /x.mkv"), "{s}");
         assert!(s.contains("-map 0:1 -c:a ac3_fixed -ac 6 -b:a 448k"));
@@ -448,6 +502,9 @@ mod tests {
 
     #[test]
     fn parses_segment_list() {
-        assert_eq!(finished_segments("2.ts,0.0,6.0\n3.ts,6.0,12.0\n"), vec![2, 3]);
+        assert_eq!(
+            finished_segments("2.ts,0.0,6.0\n3.ts,6.0,12.0\n"),
+            vec![2, 3]
+        );
     }
 }

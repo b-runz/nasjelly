@@ -19,9 +19,11 @@ use tokio_util::io::ReaderStream;
 use crate::config::Config;
 use crate::hls::{self, Keyframes, Transcoder};
 use crate::library::{self, Library, display_name, external_subs, hash_id};
-use crate::playback::{self, AudioOut, Decision, DeviceProfile};
+use crate::matrix::ClientMatrix;
+use crate::playback::{self, AudioOut, Decision, DeviceProfile, VideoBackend};
 use crate::probe::{MediaInfo, Prober, Stream, StreamKind};
 use crate::stream;
+use crate::usb_backend::{self, UsbJob, UsbManager};
 
 pub const SERVER_VERSION: &str = "10.10.7";
 const TICKS_PER_SEC: f64 = 10_000_000.0;
@@ -32,6 +34,11 @@ pub struct AppState {
     pub prober: Prober,
     pub keyframes: Keyframes,
     pub transcoder: Transcoder,
+    /// §12 playback ladder: the client matrix (built-in or override file).
+    pub matrix: ClientMatrix,
+    /// USB appliance manager (lazy connect; a no-op while `[usb_device]` is
+    /// disabled, so the local paths stay unchanged).
+    pub usb: UsbManager,
     pub server_id: String,
     pub user_id: String,
     pub token: String,
@@ -43,13 +50,21 @@ impl AppState {
         let user_id = hash_id(&format!("nasjelly-user:{}", cfg.username));
         // stable across restarts so the Roku stays logged in
         let token = hash_id(&format!("nasjelly-token:{}:{}", cfg.username, cfg.password));
+        let (matrix, warnings) = ClientMatrix::load_or_default(cfg.client.profile_file.as_deref());
+        for w in &warnings {
+            eprintln!("warning: {w}");
+        }
+        let transcode_base = cfg.transcode_dir.clone().unwrap_or_else(std::env::temp_dir);
         AppState {
             lib: Library::new(&cfg.folders),
             prober: Prober::new(cfg.ffprobe.clone()),
             keyframes: Keyframes::new(cfg.ffprobe.clone()),
-            transcoder: Transcoder::new(
+            transcoder: Transcoder::new(cfg.ffmpeg.clone(), transcode_base.join("nasjelly-hls")),
+            matrix,
+            usb: UsbManager::new(
+                cfg.usb_device.clone(),
                 cfg.ffmpeg.clone(),
-                cfg.transcode_dir.clone().unwrap_or_else(std::env::temp_dir).join("nasjelly-hls"),
+                transcode_base.clone(),
             ),
             server_id,
             user_id,
@@ -82,15 +97,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/shows/nextup", get(empty_items))
         .route("/items/{id}", get(item))
         .route("/users/{uid}/items/{id}", get(user_item))
-        .route("/items/{id}/playbackinfo", post(playback_info).get(playback_info))
+        .route(
+            "/items/{id}/playbackinfo",
+            post(playback_info).get(playback_info),
+        )
         .route("/videos/{id}/stream", get(video_stream))
         .route("/videos/{id}/master.m3u8", get(hls_playlist))
         .route("/videos/{id}/main.m3u8", get(hls_playlist))
         .route("/videos/{id}/hls/{segment}", get(hls_segment))
         .route("/videos/{id}/subtitletracks", get(subtitle_tracks))
         .route("/videos/{id}/subtitle.vtt", get(subtitle_vtt))
-        .route("/videos/{id}/{msid}/subtitles/{index}/{start}/{file}", get(subtitle))
-        .route("/videos/{id}/{msid}/subtitles/{index}/{file}", get(subtitle_no_start))
+        .route(
+            "/videos/{id}/{msid}/subtitles/{index}/{start}/{file}",
+            get(subtitle),
+        )
+        .route(
+            "/videos/{id}/{msid}/subtitles/{index}/{file}",
+            get(subtitle_no_start),
+        )
         .route("/sessions", get(empty_array))
         .route("/sessions/playing", post(no_content))
         .route("/sessions/playing/progress", post(no_content))
@@ -109,9 +133,14 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// Query string as a map with lowercased keys.
 fn query_map(raw: &Option<String>) -> HashMap<String, String> {
-    let pairs: Vec<(String, String)> =
-        raw.as_deref().map(|q| serde_urlencoded::from_str(q).unwrap_or_default()).unwrap_or_default();
-    pairs.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect()
+    let pairs: Vec<(String, String)> = raw
+        .as_deref()
+        .map(|q| serde_urlencoded::from_str(q).unwrap_or_default())
+        .unwrap_or_default();
+    pairs
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect()
 }
 
 /// Token from `Authorization`/`X-Emby-Authorization` (`Token="..."`), `X-Emby-Token`,
@@ -138,7 +167,10 @@ pub fn request_token(headers: &HeaderMap, query: &HashMap<String, String>) -> Op
             return Some(v.to_string());
         }
     }
-    query.get("api_key").or_else(|| query.get("apikey")).cloned()
+    query
+        .get("api_key")
+        .or_else(|| query.get("apikey"))
+        .cloned()
 }
 
 fn is_public(path: &str) -> bool {
@@ -171,16 +203,26 @@ async fn cors(req: Request, next: Next) -> Response {
     };
     let h = resp.headers_mut();
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
-    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        "GET, POST, OPTIONS".parse().unwrap(),
+    );
     h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "*".parse().unwrap());
-    h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Length, Content-Range".parse().unwrap());
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        "Content-Length, Content-Range".parse().unwrap(),
+    );
     resp
 }
 
 async fn log_requests(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
-    let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let range = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let started = std::time::Instant::now();
     let resp = next.run(req).await;
     let range = range.map(|r| format!(" [{r}]")).unwrap_or_default();
@@ -197,7 +239,10 @@ async fn log_requests(req: Request, next: Next) -> Response {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn json_response(v: Value) -> Response {
@@ -227,7 +272,10 @@ async fn ping() -> &'static str {
 // ---------- system & users ----------
 
 async fn public_info(State(st): St, headers: HeaderMap) -> Response {
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
     json_response(json!({
         "LocalAddress": format!("http://{host}"),
         "ServerName": st.cfg.server_name,
@@ -451,7 +499,9 @@ pub fn stream_list(id: &str, path: &Path, info: &MediaInfo) -> StreamList {
     for a in info.audio() {
         let idx = json.len();
         let lang = a.language.clone().unwrap_or_default();
-        let mut title = format!("{} {}", a.codec.to_uppercase(), channel_layout(a.channels)).trim().to_string();
+        let mut title = format!("{} {}", a.codec.to_uppercase(), channel_layout(a.channels))
+            .trim()
+            .to_string();
         if !lang.is_empty() {
             title = format!("{} - {title}", lang.to_uppercase());
         }
@@ -476,7 +526,11 @@ pub fn stream_list(id: &str, path: &Path, info: &MediaInfo) -> StreamList {
     for sub in external_subs(path) {
         let idx = json.len();
         let lang = sub.language.clone().unwrap_or_default();
-        let display = if lang.is_empty() { format!("{} - SRT", sub.title) } else { format!("{} - SRT ({})", lang.to_uppercase(), sub.title) };
+        let display = if lang.is_empty() {
+            format!("{} - SRT", sub.title)
+        } else {
+            format!("{} - SRT ({})", lang.to_uppercase(), sub.title)
+        };
         json.push(json!({
             "Index": idx, "Type": "Subtitle", "Codec": "srt", "Language": sub.language,
             "Title": sub.title, "DisplayTitle": display,
@@ -488,7 +542,12 @@ pub fn stream_list(id: &str, path: &Path, info: &MediaInfo) -> StreamList {
         }));
         subs.push((idx, sub.path));
     }
-    StreamList { json, audio, subs, default_audio }
+    StreamList {
+        json,
+        audio,
+        subs,
+        default_audio,
+    }
 }
 
 fn media_source(id: &str, path: &Path, info: &MediaInfo, streams: &StreamList) -> Value {
@@ -547,7 +606,9 @@ async fn item(st: St, UrlPath(id): UrlPath<String>) -> Response {
 }
 
 async fn item_response(st: &AppState, id: &str) -> Response {
-    let Some(path) = st.lib.resolve(id) else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(path) = st.lib.resolve(id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     if path.is_dir() {
         return json_response(folder_dto(st, id, &path));
     }
@@ -576,7 +637,9 @@ async fn items(State(st): St, RawQuery(raw): RawQuery) -> Response {
     if parent.is_empty() {
         return empty_items().await;
     }
-    let Some(dir) = st.lib.resolve(parent) else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(dir) = st.lib.resolve(parent) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let entries = match st.lib.list_dir(&dir) {
         Ok(e) => e,
         Err(e) => {
@@ -610,7 +673,11 @@ async fn items(State(st): St, RawQuery(raw): RawQuery) -> Response {
     if sort_by.contains("datecreated") || sort_by.contains("datelastcontentadded") {
         rows.sort_by(|a, b| a.0.modified.cmp(&b.0.modified));
     } else {
-        rows.sort_by(|a, b| b.0.is_dir.cmp(&a.0.is_dir).then_with(|| lower(&a.1).cmp(&lower(&b.1))));
+        rows.sort_by(|a, b| {
+            b.0.is_dir
+                .cmp(&a.0.is_dir)
+                .then_with(|| lower(&a.1).cmp(&lower(&b.1)))
+        });
     }
     if get("sortorder").eq_ignore_ascii_case("descending") {
         rows.reverse();
@@ -636,15 +703,27 @@ async fn items(State(st): St, RawQuery(raw): RawQuery) -> Response {
 
 // ---------- playback ----------
 
-fn pick_audio<'a>(info: &'a MediaInfo, streams: &StreamList, requested: Option<usize>) -> Option<(usize, &'a Stream)> {
+fn pick_audio<'a>(
+    info: &'a MediaInfo,
+    streams: &StreamList,
+    requested: Option<usize>,
+) -> Option<(usize, &'a Stream)> {
     let exposed = requested
         .filter(|r| streams.audio.iter().any(|(i, _)| i == r))
         .or(streams.default_audio)?;
     let (_, ff) = streams.audio.iter().find(|(i, _)| *i == exposed)?;
-    info.streams.iter().find(|s| s.index == *ff).map(|s| (exposed, s))
+    info.streams
+        .iter()
+        .find(|s| s.index == *ff)
+        .map(|s| (exposed, s))
 }
 
-async fn playback_info(State(st): St, UrlPath(id): UrlPath<String>, RawQuery(raw): RawQuery, body: Bytes) -> Response {
+async fn playback_info(
+    State(st): St,
+    UrlPath(id): UrlPath<String>,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Response {
     let q = query_map(&raw);
     let (path, info) = match video_info(&st, &id).await {
         Ok(v) => v,
@@ -658,9 +737,36 @@ async fn playback_info(State(st): St, UrlPath(id): UrlPath<String>, RawQuery(raw
     let requested_audio = q.get("audiostreamindex").and_then(|v| v.parse().ok());
 
     let streams = stream_list(&id, &path, &info);
-    let audio = pick_audio(&info, &streams, requested_audio);
-    let decision = playback::decide(&path, &info, audio.map(|(_, s)| s), &profile);
-    let play_session = hash_id(&format!("{id}:{}:{:?}", unix_now(), std::time::Instant::now()));
+    // §12.9 P0: with the ladder on, track selection prefers a directly-playable
+    // audio track (§12.3) and the decision routes through the matrix ladder;
+    // with it off (default) the legacy path is byte-identical to before.
+    let ladder = st.cfg.client.ladder;
+    let audio = if ladder {
+        playback::select_audio(&info, &streams.audio, requested_audio, &st.matrix)
+    } else {
+        pick_audio(&info, &streams, requested_audio)
+    };
+    let decision = if ladder {
+        // Connected appliance caps, if any (lazy connect; None when absent,
+        // disabled, or too old for caps@0.2 tier-1 gating — §12.4 degrades to
+        // local, never a protocol error).
+        let caps = st.usb.appliance().await.and_then(|a| a.caps_snapshot());
+        let ctx = playback::LadderCtx {
+            profile: &profile,
+            matrix: &st.matrix,
+            pgs_policy: st.cfg.client.pgs_policy.unwrap_or(st.matrix.pgs_policy),
+            appliance: caps.as_deref(),
+            fallback_local: st.cfg.usb_device.fallback_local,
+        };
+        playback::decide_ladder(&path, &info, audio.map(|(_, s)| s), &ctx)
+    } else {
+        playback::decide(&path, &info, audio.map(|(_, s)| s), &profile)
+    };
+    let play_session = hash_id(&format!(
+        "{id}:{}:{:?}",
+        unix_now(),
+        std::time::Instant::now()
+    ));
 
     let mut source = media_source(&id, &path, &info, &streams);
     let o = source.as_object_mut().unwrap();
@@ -669,7 +775,14 @@ async fn playback_info(State(st): St, UrlPath(id): UrlPath<String>, RawQuery(raw
     }
     match &decision {
         Decision::DirectPlay => {}
-        Decision::Remux { audio: audio_out, reasons } => {
+        Decision::Remux {
+            audio: audio_out,
+            audio_backend,
+            reasons,
+        } => {
+            // §12.4/P2: tier-1 conversion backend — the appliance when caps@0.2
+            // advertises it (AudioBackend=appliance reaches the segment route);
+            // otherwise (or for old daemons) the local path runs it, unchanged.
             o.insert("SupportsDirectPlay".into(), json!(false));
             o.insert("SupportsDirectStream".into(), json!(false));
             let (mode, channels) = match audio_out {
@@ -685,12 +798,51 @@ async fn playback_info(State(st): St, UrlPath(id): UrlPath<String>, RawQuery(raw
                 url.push_str(&format!("&AudioStreamIndex={exposed}"));
             }
             url.push_str(&format!("&TranscodeReasons={}", reasons.join(",")));
+            if matches!(audio_backend, Some(playback::AudioBackend::Appliance)) {
+                url.push_str("&AudioBackend=appliance");
+            }
+            o.insert("TranscodingUrl".into(), json!(url));
+            o.insert("TranscodingSubProtocol".into(), json!("hls"));
+            o.insert("TranscodingContainer".into(), json!("ts"));
+        }
+        Decision::Transcode {
+            audio: audio_out,
+            video_backend,
+            reasons,
+        } => {
+            // Tier 2 (§12.3): video re-encode. The appliance backend is signalled
+            // to the segment route via `VideoBackend=appliance`; the local
+            // backend reuses the remux URL (best-effort until P2's local
+            // transcode lands).
+            o.insert("SupportsDirectPlay".into(), json!(false));
+            o.insert("SupportsDirectStream".into(), json!(false));
+            o.insert("SupportsTranscoding".into(), json!(true));
+            let (mode, channels) = match audio_out {
+                Some(AudioOut::Copy) | None => ("copy", 0),
+                Some(AudioOut::Ac3 { channels }) => ("ac3", *channels),
+                Some(AudioOut::Aac { channels }) => ("aac", *channels),
+            };
+            let mut url = format!(
+                "/videos/{id}/master.m3u8?MediaSourceId={id}&PlaySessionId={play_session}&ApiKey={}&AudioOut={mode}&AudioChannels={channels}",
+                st.token
+            );
+            if let Some((exposed, _)) = audio {
+                url.push_str(&format!("&AudioStreamIndex={exposed}"));
+            }
+            url.push_str(&format!("&TranscodeReasons={}", reasons.join(",")));
+            if *video_backend == VideoBackend::Appliance {
+                url.push_str("&VideoBackend=appliance");
+            }
             o.insert("TranscodingUrl".into(), json!(url));
             o.insert("TranscodingSubProtocol".into(), json!("hls"));
             o.insert("TranscodingContainer".into(), json!("ts"));
         }
         Decision::Unplayable { reasons } => {
-            println!("{}: cannot play without re-encoding video ({})", path.display(), reasons.join(","));
+            println!(
+                "{}: cannot play without re-encoding video ({})",
+                path.display(),
+                reasons.join(",")
+            );
             o.insert("SupportsDirectPlay".into(), json!(false));
             o.insert("SupportsDirectStream".into(), json!(false));
             o.insert("SupportsTranscoding".into(), json!(false));
@@ -715,14 +867,120 @@ async fn segments_for(st: &AppState, path: &Path, info: &MediaInfo) -> Vec<(f64,
     }
 }
 
-async fn hls_playlist(State(st): St, UrlPath(id): UrlPath<String>, RawQuery(raw): RawQuery) -> Response {
+/// Tier-2 segment production through the appliance (§12.3; the proven G4
+/// route). Negotiation failures (codec/limits/absent device) surface to the
+/// caller, which answers 503 — mid-stream link loss and the `fallback_local`
+/// retry policy are H4 territory.
+async fn appliance_segment(
+    st: &AppState,
+    id: &str,
+    path: &Path,
+    info: &MediaInfo,
+    segs: &[(f64, f64)],
+    n: usize,
+    audio_index: Option<usize>,
+) -> Result<PathBuf, String> {
+    let audio_stream = audio_index.and_then(|i| {
+        info.streams
+            .iter()
+            .find(|s| s.index == i && s.kind == StreamKind::Audio)
+    });
+    let negotiated = st
+        .usb
+        .negotiate(info, audio_stream)
+        .await
+        .map_err(|reasons| reasons.join(", "))?;
+    for note in &negotiated.notes {
+        println!("usb appliance: {note}");
+    }
+    let spec = UsbJob {
+        // keyed like hls::JobSpec: a different audio choice replaces the job
+        key: format!(
+            "{id}:usb:{:?}:{}",
+            audio_index,
+            negotiated.profile.audio_codec.as_deref().unwrap_or("copy")
+        ),
+        path,
+        size: info.size,
+        duration_secs: info.duration_secs,
+        segments: segs,
+        profile: negotiated.profile,
+    };
+    st.usb.segment(&spec, n).await
+}
+
+async fn hls_playlist(
+    State(st): St,
+    UrlPath(id): UrlPath<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let (path, info) = match video_info(&st, &id).await {
         Ok(v) => v,
         Err(r) => return r,
     };
     let segs = segments_for(&st, &path, &info).await;
     let body = hls::playlist(&segs, raw.as_deref().unwrap_or(""));
-    ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], body).into_response()
+    (
+        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+        body,
+    )
+        .into_response()
+}
+
+/// Tier-1 segment production (§12.5/§12.6): appliance audio window + local
+/// video slice + repack. Retry policy: one retry, then the job degrades to
+/// the local converter (§12.6) and the caller serves the remaining ranges
+/// locally; the degraded marking persists for the job's life.
+async fn tier1_segment(
+    st: &AppState,
+    id: &str,
+    path: &Path,
+    info: &MediaInfo,
+    segs: &[(f64, f64)],
+    n: usize,
+    audio: Option<(usize, &AudioOut)>,
+) -> Result<PathBuf, String> {
+    let Some((audio_index, audio_out)) = audio else {
+        return Err("no audio track to offload".into());
+    };
+    let (codec, channels) = match audio_out {
+        AudioOut::Ac3 { channels } => ("ac3", *channels),
+        AudioOut::Aac { channels } => ("aac", *channels),
+        AudioOut::Copy => return Err("audio copy needs no offload".into()),
+    };
+    let Some(off) = st.usb.offload().await else {
+        return Err("appliance not connected".into());
+    };
+    if off.degraded() {
+        return Err(format!(
+            "tier-1 degraded ({})",
+            off.degraded_reason().unwrap_or_default()
+        ));
+    }
+    let video_index = info.video().map(|v| v.index).unwrap_or(0);
+    let spec = usb_backend::OffloadJobSpec {
+        // keyed like the other backends: a different audio choice replaces the job
+        key: format!("{id}:tier1:{audio_index}:{codec}{channels}"),
+        path,
+        segments: segs,
+        video_index,
+        audio_index,
+        audio_codec: codec.to_string(),
+        audio_channels: channels,
+    };
+    match off.segment(&spec, n).await {
+        Ok(f) => Ok(f),
+        Err(e1) => {
+            println!("tier-1 appliance window {n}: {e1} — retrying once (§12.6)");
+            match off.segment(&spec, n).await {
+                Ok(f) => Ok(f),
+                Err(e2) => {
+                    off.mark_local_only(format!("window {n}: {e1} / retry: {e2}"));
+                    Err(format!("tier-1 degraded to local ({e2})"))
+                }
+            }
+        }
+    }
 }
 
 async fn hls_segment(
@@ -740,17 +998,35 @@ async fn hls_segment(
     };
     let kf = st.keyframes.get(&path).await;
     let segs = segments_for(&st, &path, &info).await;
-    let Some(video) = info.video() else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(video) = info.video() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
 
     let streams = stream_list(&id, &path, &info);
     let requested = q.get("audiostreamindex").and_then(|v| v.parse().ok());
-    let channels: u32 = q.get("audiochannels").and_then(|v| v.parse().ok()).unwrap_or(2);
+    let channels: u32 = q
+        .get("audiochannels")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
     let audio_out = match q.get("audioout").map(String::as_str) {
         Some("ac3") => AudioOut::Ac3 { channels },
         Some("aac") => AudioOut::Aac { channels },
         _ => AudioOut::Copy,
     };
     let audio = pick_audio(&info, &streams, requested).map(|(_, s)| (s.index, &audio_out));
+    // Tier-2 jobs signalled by the playback ladder carry `VideoBackend=appliance`
+    // (§12.3); everything else keeps the unchanged local remux path.
+    let want_appliance = q
+        .get("videobackend")
+        .map(|v| v.eq_ignore_ascii_case("appliance"))
+        .unwrap_or(false);
+    // Tier-1 audio-offload jobs (decision backend Appliance, §12.5) carry
+    // `AudioBackend=appliance`; without it (or when the appliance is absent /
+    // an old daemon) the local converter runs, unchanged (GL4).
+    let want_offload = q
+        .get("audiobackend")
+        .map(|v| v.eq_ignore_ascii_case("appliance"))
+        .unwrap_or(false);
     let spec = hls::JobSpec {
         key: format!("{id}:{:?}:{:?}", audio.map(|(i, _)| i), audio_out),
         path: &path,
@@ -759,18 +1035,47 @@ async fn hls_segment(
         video_index: video.index,
         audio,
     };
-    let file = match st.transcoder.segment(&spec, n).await {
-        Ok(f) => f,
-        Err(e) => {
-            println!("transcode: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let file = if want_appliance {
+        match appliance_segment(&st, &id, &path, &info, &segs, n, audio.map(|(i, _)| i)).await {
+            Ok(f) => f,
+            Err(e) => {
+                println!("usb appliance segment {n}: {e}");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+    } else if want_offload {
+        // §12.5/§12.6 tier-1 execution: appliance audio window + local video
+        // slice + repack; failures fall back to the local audio transcode.
+        match tier1_segment(&st, &id, &path, &info, &segs, n, audio).await {
+            Ok(f) => f,
+            Err(e) => {
+                println!("tier-1: {e} — serving via local audio transcode");
+                match st.transcoder.segment(&spec, n).await {
+                    Ok(f) => f,
+                    Err(e2) => {
+                        println!("transcode: {e2}");
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                }
+            }
+        }
+    } else {
+        match st.transcoder.segment(&spec, n).await {
+            Ok(f) => f,
+            Err(e) => {
+                println!("transcode: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
         }
     };
     match tokio::fs::File::open(&file).await {
         Ok(f) => {
             let len = f.metadata().await.map(|m| m.len()).unwrap_or(0);
             (
-                [(header::CONTENT_TYPE, "video/mp2t".to_string()), (header::CONTENT_LENGTH, len.to_string())],
+                [
+                    (header::CONTENT_TYPE, "video/mp2t".to_string()),
+                    (header::CONTENT_LENGTH, len.to_string()),
+                ],
                 Body::from_stream(ReaderStream::with_capacity(f, 64 * 1024)),
             )
                 .into_response()
@@ -823,12 +1128,20 @@ async fn subtitle_tracks(State(st): St, UrlPath(id): UrlPath<String>) -> Respons
         Err(r) => return r,
     };
     let mut tracks = Vec::new();
-    for s in info.streams.iter().filter(|s| s.kind == StreamKind::Subtitle) {
+    for s in info
+        .streams
+        .iter()
+        .filter(|s| s.kind == StreamKind::Subtitle)
+    {
         if !TEXT_SUB_CODECS.contains(&s.codec.as_str()) {
             continue;
         }
         let lang = s.language.clone().unwrap_or_default();
-        let mut title = s.title.clone().unwrap_or_else(|| format!("{} {}", lang.to_uppercase(), s.codec).trim().to_string());
+        let mut title = s.title.clone().unwrap_or_else(|| {
+            format!("{} {}", lang.to_uppercase(), s.codec)
+                .trim()
+                .to_string()
+        });
         if s.is_forced {
             title.push_str(" (forced)");
         }
@@ -841,25 +1154,40 @@ async fn subtitle_tracks(State(st): St, UrlPath(id): UrlPath<String>) -> Respons
     json_response(json!({ "Tracks": tracks }))
 }
 
-async fn subtitle_vtt(State(st): St, UrlPath(id): UrlPath<String>, RawQuery(raw): RawQuery) -> Response {
+async fn subtitle_vtt(
+    State(st): St,
+    UrlPath(id): UrlPath<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let q = query_map(&raw);
-    let Some(track) = q.get("track") else { return StatusCode::BAD_REQUEST.into_response() };
+    let Some(track) = q.get("track") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let (path, info) = match video_info(&st, &id).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let vtt = if let Some(n) = track.strip_prefix('x').and_then(|n| n.parse::<usize>().ok()) {
+    let vtt = if let Some(n) = track
+        .strip_prefix('x')
+        .and_then(|n| n.parse::<usize>().ok())
+    {
         let subs = external_subs(&path);
-        let Some(sub) = subs.get(n) else { return StatusCode::NOT_FOUND.into_response() };
+        let Some(sub) = subs.get(n) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
         match tokio::fs::read(&sub.path).await {
             Ok(bytes) => crate::vtt::srt_to_vtt(&to_utf8(&bytes)),
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
         }
-    } else if let Some(n) = track.strip_prefix('e').and_then(|n| n.parse::<usize>().ok()) {
-        let is_text_sub = info
-            .streams
-            .iter()
-            .any(|s| s.index == n && s.kind == StreamKind::Subtitle && TEXT_SUB_CODECS.contains(&s.codec.as_str()));
+    } else if let Some(n) = track
+        .strip_prefix('e')
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        let is_text_sub = info.streams.iter().any(|s| {
+            s.index == n
+                && s.kind == StreamKind::Subtitle
+                && TEXT_SUB_CODECS.contains(&s.codec.as_str())
+        });
         if !is_text_sub {
             return StatusCode::NOT_FOUND.into_response();
         }
@@ -874,7 +1202,10 @@ async fn subtitle_vtt(State(st): St, UrlPath(id): UrlPath<String>, RawQuery(raw)
         match out {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
             Ok(o) => {
-                println!("subtitle extract: {}", String::from_utf8_lossy(&o.stderr).trim());
+                println!(
+                    "subtitle extract: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
             Err(e) => {
@@ -909,7 +1240,10 @@ mod tests {
             "authorization",
             HeaderValue::from_static(r#"MediaBrowser Client="Jellyfin Roku", Device="Roku", DeviceId="x", Version="3", Token="abc123""#),
         );
-        assert_eq!(request_token(&h, &HashMap::new()).as_deref(), Some("abc123"));
+        assert_eq!(
+            request_token(&h, &HashMap::new()).as_deref(),
+            Some("abc123")
+        );
     }
 
     #[test]

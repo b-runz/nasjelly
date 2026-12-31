@@ -1,0 +1,75 @@
+#!/bin/sh
+# S90nasjelly — Entware init script for the NasJelly media server.
+# Same boot chain as S88transmission: rcS -> /etc/init.d/Entware.sh ->
+# rc.unslung -> this script (qpkgd kicks the chain off a few minutes after
+# boot). Everything (binaries, config, logs, transcode tmp) lives under the
+# persistent Download share: /share/HDA_DATA/Download/.nasjelly — anything
+# outside /share/Download is wiped on reboot.
+#
+# start.sh recreates the tmpfs usbfs node (R6), waits for the USB appliance
+# if the phone is still booting (WAIT_SECS, default 300), then execs the
+# server. It is launched detached here so the boot chain never blocks on it.
+#
+# Interface mirrors rc.func: start|stop|restart|check|kill.
+
+BASE=/share/HDA_DATA/Download/.nasjelly
+PIDFILE=$BASE/tmp/nasjelly.pid
+PROCS=nasjelly
+DESC=nasjelly
+
+running() {
+    pidof $PROCS >/dev/null 2>&1 && return 0
+    # start.sh may still be waiting for the appliance (not exec'd yet).
+    if [ -f "$PIDFILE" ]; then
+        P=$(cat "$PIDFILE" 2>/dev/null)
+        [ -n "$P" ] && kill -0 "$P" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+case "$1" in
+    start)
+        if running; then
+            echo "$DESC already running"
+            exit 0
+        fi
+        [ -x "$BASE/start.sh" ] || { logger -t $DESC "$BASE/start.sh missing or not executable"; exit 1; }
+        # Detach: start.sh may wait for the appliance; do not block the chain.
+        ( "$BASE/start.sh" >> "$BASE/logs/server.log" 2>&1 < /dev/null & )
+        logger -t $DESC "start requested via $0"
+        ;;
+    stop|kill)
+        SIG=TERM
+        [ "$1" = "kill" ] && SIG=KILL
+        if [ -f "$PIDFILE" ]; then
+            P=$(cat "$PIDFILE" 2>/dev/null)
+            [ -n "$P" ] && kill -"$SIG" "$P" 2>/dev/null
+        fi
+        killall $PROCS 2>/dev/null
+        C=0
+        while running && [ $C -lt 10 ]; do sleep 1; C=$((C + 1)); done
+        if running; then
+            echo "$DESC failed to stop"
+            exit 255
+        fi
+        echo "$DESC stopped"
+        ;;
+    restart)
+        $0 stop
+        sleep 1
+        $0 start
+        ;;
+    check|status)
+        if running; then
+            echo "$DESC alive"
+            exit 0
+        fi
+        echo "$DESC dead"
+        exit 1
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|check|kill}"
+        exit 1
+        ;;
+esac
+exit 0

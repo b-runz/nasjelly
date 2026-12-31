@@ -11,10 +11,14 @@ use tokio_util::io::ReaderStream;
 /// `Ok(None)` means no usable Range header; `Err(())` means unsatisfiable.
 pub fn parse_range(value: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
     let Some(v) = value else { return Ok(None) };
-    let Some(spec) = v.trim().strip_prefix("bytes=") else { return Ok(None) };
+    let Some(spec) = v.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
     // multiple ranges: serve only the first
     let spec = spec.split(',').next().unwrap_or("").trim();
-    let Some((a, b)) = spec.split_once('-') else { return Ok(None) };
+    let Some((a, b)) = spec.split_once('-') else {
+        return Ok(None);
+    };
     let (a, b) = (a.trim(), b.trim());
     if len == 0 {
         return Err(());
@@ -27,7 +31,11 @@ pub fn parse_range(value: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, 
         (len.saturating_sub(n), len - 1)
     } else {
         let start: u64 = a.parse().map_err(|_| ())?;
-        let end = if b.is_empty() { len - 1 } else { b.parse::<u64>().map_err(|_| ())?.min(len - 1) };
+        let end = if b.is_empty() {
+            len - 1
+        } else {
+            b.parse::<u64>().map_err(|_| ())?.min(len - 1)
+        };
         (start, end)
     };
     if start >= len || start > end {
@@ -37,7 +45,12 @@ pub fn parse_range(value: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, 
 }
 
 pub fn content_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("mkv") => "video/x-matroska",
         Some("webm") => "video/webm",
         Some("mp4") | Some("m4v") => "video/mp4",

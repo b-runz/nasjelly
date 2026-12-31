@@ -1,0 +1,8 @@
+[package]
+name = "nasjelly-tc-proto"
+version = "0.1.0"
+edition = "2024"
+description = "Wire framing for the nasjelly USB hardware-transcoding appliance (spec §4.2); shared with nasjelly-tcd"
+
+[dependencies]
+bytes = "1"
