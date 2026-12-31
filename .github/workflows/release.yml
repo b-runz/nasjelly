@@ -20,10 +20,37 @@ jobs:
           rustup default stable
           rustup target add armv5te-unknown-linux-musleabi
 
-      - name: Build (static musl, lld linker)
-        # --no-default-features: the QNAP target has no libusb to link against, so
-        # the USB appliance transport (feature "usb") is compiled out there.
-        run: cargo build --release --target armv5te-unknown-linux-musleabi --no-default-features
+      - name: Restore cached QNAP sysroot
+        id: cache-sysroot
+        uses: actions/cache@v4
+        with:
+          path: build/qnap-sysroot
+          key: qnap-sysroot-${{ hashFiles('configs/qnap-toolchain.versions', 'scripts/build-qnap-sysroot.sh') }}
+
+      - name: Fetch pinned kernel UAPI source (sparse, blobless)
+        if: steps.cache-sysroot.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          COMMIT=$(sed -n 's/^kernel\.commit=//p' configs/qnap-toolchain.versions)
+          git clone --depth 1 --filter=blob:none --no-checkout \
+            https://github.com/b-runz/mainline-redfin-kernel.git build/kernel-linux
+          cd build/kernel-linux
+          git sparse-checkout init --no-cone
+          git sparse-checkout set \
+            '/include/uapi/*' '/arch/arm/include/uapi/*' '/arch/arm/tools/*' '/scripts/*' \
+            '/Makefile' '/Kbuild' '/arch/Makefile*' '/arch/Kbuild*' '/arch/arm/Makefile*'
+          git checkout "$COMMIT" 2>/dev/null || { git fetch --depth 1 origin "$COMMIT" && git checkout "$COMMIT"; }
+
+      - name: Build QNAP sysroot (musl + processed UAPI headers)
+        if: steps.cache-sysroot.outputs.cache-hit != 'true'
+        run: KERNEL_SRC="$PWD/build/kernel-linux" ./scripts/build-qnap-sysroot.sh
+
+      - name: Build (static musl, vendored libusb, lld linker)
+        # Default features: the usb appliance transport is compiled IN (plan
+        # B6); libusb 1.0.27 is vendored inside libusb1-sys and cross-built
+        # against the pinned sysroot. PKG_CONFIG_LIBDIR=/nonexistent keeps the
+        # host libudev out (R4); the script asserts it stayed out.
+        run: ./scripts/build-qnap.sh
 
       - name: Verify static ARM binary
         run: |
