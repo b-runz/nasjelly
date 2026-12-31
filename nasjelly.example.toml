@@ -33,3 +33,12 @@ ffprobe = "ffprobe"
 [[folders]]
 name = "Downloads"
 path = "/share/Downloads"
+
+# Client capability matrix + playback ladder (docs/plan-libusb-android-transcoding.md §12).
+# ladder = false (default) keeps the legacy profile-string matching; true enables
+# the matrix-refined tier 0/1/2 routing (direct / audio-offload / full transcode,
+# with Unplayable routed to the appliance when [usb_device] is enabled+present).
+# [client]
+# ladder = false
+# pgs_policy = "burn"   # embedded image subs (PGS): "burn" forces tier 2, "drop" removes them
+# profile_file = ""     # optional JSON override for the built-in roku-default matrix

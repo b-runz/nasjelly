@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+use crate::matrix::PgsPolicy;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Folder {
     pub name: String,
@@ -106,6 +108,33 @@ impl Default for UsbDevice {
     }
 }
 
+/// `[client]`: client-capability matrix and playback-ladder knobs (§12).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Client {
+    /// §12.9 P0 flag: enable the playback ladder (matrix-refined tier 0/1/2
+    /// routing with `Unplayable`→tier-2). `false` (default) keeps the legacy
+    /// profile-string matching behaviour unchanged.
+    #[serde(default)]
+    pub ladder: bool,
+    /// Image-subtitle policy override (§12.10 #1): `"burn"` forces tier 2,
+    /// `"drop"` removes embedded image subs. `None` = matrix default (burn).
+    #[serde(default)]
+    pub pgs_policy: Option<PgsPolicy>,
+    /// Optional JSON override for the built-in client matrix (§12.2).
+    #[serde(default)]
+    pub profile_file: Option<PathBuf>,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Client {
+            ladder: false,
+            pgs_policy: None,
+            profile_file: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default = "default_server_name")]
@@ -126,6 +155,9 @@ pub struct Config {
     /// USB hardware-transcode appliance settings (step H3). Absent section = disabled.
     #[serde(default)]
     pub usb_device: UsbDevice,
+    /// Client capability matrix + playback-ladder settings (§12). Absent = defaults.
+    #[serde(default)]
+    pub client: Client,
     pub folders: Vec<Folder>,
 }
 
@@ -172,6 +204,10 @@ mod tests {
         assert!(cfg.usb_device.fallback_local);
         // default target list = just the primary pair
         assert_eq!(cfg.usb_device.targets().len(), 1);
+        // no [client] section: ladder off, matrix defaults, no override
+        assert!(!cfg.client.ladder);
+        assert_eq!(cfg.client.pgs_policy, None);
+        assert_eq!(cfg.client.profile_file, None);
     }
 
     #[test]
@@ -227,5 +263,28 @@ mod tests {
         assert_eq!(cfg.usb_device.max_sessions, 1);
         assert!(cfg.usb_device.fallback_local);
         assert!(cfg.usb_device.require_vendor_class);
+    }
+
+    #[test]
+    fn parses_full_client_section() {
+        let cfg: Config = toml::from_str(
+            r#"
+            username = "me"
+            [[folders]]
+            name = "D"
+            path = "/d"
+            [client]
+            ladder = true
+            pgs_policy = "drop"
+            profile_file = "/etc/nasjelly/matrix.json"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.client.ladder);
+        assert_eq!(cfg.client.pgs_policy, Some(PgsPolicy::Drop));
+        assert_eq!(
+            cfg.client.profile_file.as_deref(),
+            Some(Path::new("/etc/nasjelly/matrix.json"))
+        );
     }
 }

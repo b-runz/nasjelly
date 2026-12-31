@@ -3,6 +3,7 @@ mod config;
 mod discovery;
 mod hls;
 mod library;
+mod matrix;
 mod mkv;
 mod playback;
 mod probe;
