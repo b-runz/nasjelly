@@ -615,6 +615,12 @@ for the same window, with device CPU idling compared to the rows above.
   profile/level/pix_fmt/avg_frame_rate; audio sample_rate/bit_rate/layout;
   subtitle kind — all additive `Option`s), matrix data + config surface,
   `decide()` ladder rewrite, `Unplayable`→tier-2 wiring behind a flag, GL2.
+  **LANDED** on `feat/usb-transcode` (three commits: probe fields →
+  `matrix.rs` + `[client]` config → ladder + GL2 + API wiring). GL2 green;
+  the ladder sits behind `[client] ladder = false` (default) until GL3
+  validates it on the physical Roku. Known P0 boundaries (by design): tier-1
+  appliance *execution* and per-session metrics land with P2; tier-2 DTS-audio
+  negotiation waits for daemon r7 (§12.4/P1); mid-stream failover stays H4.
 - **P1 (device + harness)**: daemon r7 (caps@0.2 + copy branch + validation;
   aport + triage cycle), harness audio-only mode, GL1.
 - **P2 (integration)**: audio-slice feeder + `repack_audio_args` + tier-1
