@@ -17,6 +17,7 @@ set -eu
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 BUILD=$REPO/build
+TARGET_ENV=unknown-linux-musleabi
 SYSROOT=$BUILD/qnap-sysroot
 MUSL_VERSION=1.2.6
 MUSL_SHA256=d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
@@ -46,6 +47,49 @@ if [ ! -f "$SYSROOT/lib/libc.a" ]; then
     make SHARED_LIBS= install
   )
 fi
+
+# Link-shim for toolchains whose configure/link probes demand gcc-style bits
+# the musl sysroot lacks (crtbegin*/crtend*, -lgcc): rustup ships exactly the
+# right crt objects for this triple in its self-contained dir; empty libgcc
+# archives satisfy the -lgcc/-lgcc_s/-lgcc_eh search (nothing references them —
+# the final binary is static and rustc supplies compiler_builtins at its own
+# link). crtbeginT.o (clang's -static variant) is stood in by crtbeginS.o:
+# safe here because every consumer is pure C (ffmpeg core, libusb) — the
+# S/T distinction only matters for C++ exception/init-array handling.
+RUST_SELF_CONTAINED=$(rustc --print sysroot)/lib/rustlib/armv5te-$TARGET_ENV/lib/self-contained
+SHIM=$BUILD/toolchain-shim
+mkdir -p "$SHIM"
+for o in crtbegin.o crtbeginS.o crtend.o crtendS.o; do
+  cp -f "$RUST_SELF_CONTAINED/$o" "$SHIM/"
+done
+cp -f "$SHIM/crtbeginS.o" "$SHIM/crtbeginT.o"
+# libgcc.a gets rustup's prebuilt compiler_builtins objects for this exact
+# triple: musl's arm code calls soft-ABI helpers (__aeabi_uidiv & co.) that
+# only compiler-rt/libgcc normally supplies; rustc resolves them internally,
+# pure-C links (ffmpeg) need them in the archive. Empty companions satisfy
+# -lgcc_s/-lgcc_eh searches (nothing references unwinding here).
+BUILTINS_RLIB=$(ls "$RUST_SELF_CONTAINED"/../libcompiler_builtins-*.rlib 2>/dev/null | head -1)
+if [ -n "$BUILTINS_RLIB" ]; then
+  rm -rf "$BUILD/.cb-extract" && mkdir -p "$BUILD/.cb-extract"
+  (cd "$BUILD/.cb-extract" && llvm-ar x "$BUILTINS_RLIB")
+  rm -f "$SHIM/libgcc.a"
+  (cd "$BUILD/.cb-extract" && llvm-ar rcS "$SHIM/libgcc.a" *.o)
+  rm -rf "$BUILD/.cb-extract"
+else
+  echo "warning: no compiler_builtins rlib for $TARGET_ENV; libgcc.a left as-is" >&2
+fi
+[ -f "$SHIM/libgcc.a" ] || llvm-ar rcS "$SHIM/libgcc.a" </dev/null
+for a in libgcc_s.a libgcc_eh.a; do
+  [ -f "$SHIM/$a" ] || llvm-ar rcS "$SHIM/$a" </dev/null
+done
+
+# Support symbols (mutex-serialised __sync_*_{4,8} legacy atomics for ARMv5TE,
+# rust_eh_personality stub for extracted-builtins extab refs): compile once
+# against the fresh sysroot and append to the shim libgcc.a.
+QW=$REPO/scripts/qnap-armv5-clang.sh
+QNAP_SYSROOT="$SYSROOT" "$QW" -O2 -c "$REPO/scripts/toolchain-shim-support.c" -o "$SHIM/toolchain-shim-support.o"
+llvm-ar d "$SHIM/libgcc.a" toolchain-shim-support.o 2>/dev/null || true
+llvm-ar rcS "$SHIM/libgcc.a" "$SHIM/toolchain-shim-support.o"
 
 # UAPI headers: run the pinned kernel's own headers_install (ARCH=arm) and
 # overlay linux/ + asm/ + asm-generic/ into the sysroot.
