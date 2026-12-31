@@ -609,6 +609,8 @@ dated result row; anything unverified stays default-deny.
 | 2026-12-31 | hevc10-aac.ts (40 s, HEVC Main10 1920x816 + AAC LC 5.1, TS) | **first ladder run** (`[client] ladder = true`) | ~20137 / 2004 (seg0) | seg0 2.6 s, seg1 0.02 s | decision `Transcode { audio: Copy, video_backend: Appliance }` (caps: hevc dec + h264 enc); segment ffprobes **H.264 High 8-bit 1920x832 + AAC LC 5.1** — 10→8-bit conversion happened on the device; seg1 served from the running job (chase-ahead); G4 shape through the new `VideoBackend=appliance` wiring |
 | 2026-12-31 | butterfly-effect.mkv prefix (x264 High + DTS 5.1) | tier-1 on real hardware (**GL4**) | — / 9696 (seg0) | 0.7 s | device is caps@0.1 (no `video_copy`/`audio_encoders`) → decision `Remux { Ac3{6}, audio_backend: Local }` silently; local execution delivered h264-copy + AC3 5.1; appliance untouched |
 | 2026-12-31 | adrift-in-tokyo.mkv (x264 High + AAC 2.0, mkv) | tier-0 | — | — | `DirectPlay` (matrix + live profile both pass) |
+| 2026-12-31 | contact-prefix.ts 10 s window (DTS-HD MA, `bit_rate=N/A`) | **GL1 audio-only (r7)** | 2768 / 550 (ac3-6); 2768 / 160 (aac-2) | 1.1–1.2 s | `usb-transcode-test --audio-only`: effective in 2268 kbps ≈ source audio bitrate × window; output ffprobes **ac3 6ch 48 kHz** / **aac 2ch** as declared; stall-guard episodes 57 ≤ baseline 78; session event `src-video=copy audio=ac3` |
+| 2026-12-31 | butterfly-effect.mkv window 0 (15.4 s, x264 High + DTS ≈1.7 Mbps) | **tier-1 audio offload, appliance** (r7 caps@0.2) | 3264 / 855 (USB KiB) | 2.0 s | decision `Remux{Ac3{6}, Appliance}` → `AudioBackend=appliance`; segment = **h264 copy + AC3 5.1** (9.9 MB served; video slice stayed local); USB in ≈ audio-bitrate×window, out ≈ 455 kbps — **≥5× reduction both directions** vs the full path for the same window (§12.8 target met); chase segment 1 in 1.7 s |
 
 Target after P1: a tier-1 row demonstrating ≥5× reduction in BOTH directions
 for the same window, with device CPU idling compared to the rows above.
@@ -631,8 +633,20 @@ for the same window, with device CPU idling compared to the rows above.
   negotiation waits for daemon r7 (§12.4/P1); mid-stream failover stays H4.
 - **P1 (device + harness)**: daemon r7 (caps@0.2 + copy branch + validation;
   aport + triage cycle), harness audio-only mode, GL1.
+  **LANDED**: daemon 0.2.0 (r7) in the device repo (pkgver 0.2.0/pkgrel 0,
+  deployed to the live Pixel 5 via the triage scp + detached-swap route);
+  harness `--audio-only` mode; **GL1 green** (§12.8 rows: ac3-6 and aac-2
+  targets, episodes ≤ baseline).
 - **P2 (integration)**: audio-slice feeder + `repack_audio_args` + tier-1
   execution + metrics logging, GL3 on the real Roku, GL4.
+  **LANDED + live-verified** on `feat/usb-transcode` (daemon r7 = 0.2.0 in
+  the device repo; `AudioOffload` backend + `AudioBackend=appliance` wiring).
+  GL4 demonstrated live twice: caps@0.1 device → tier-1 Local silently
+  (2026-12-31 ladder run); r7 caps@0.2 → tier-1 Appliance (§12.8 rows).
+  Deviation from the sketch: per-window synchronous production (cache = file
+  existence) instead of a continuous segmenting repack — exact boundaries,
+  same client contract. **GL3 (real Roku) and P3 remain device-gated** —
+  they need the physical Roku (matrix playbook, drift measurement).
 - **P3 (optional)**: ECP model refinement (§12.2 layer 3), E-AC-3 and
   text-subtitle track support, concurrency study.
 
