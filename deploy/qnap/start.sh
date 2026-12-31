@@ -1,30 +1,65 @@
 #!/bin/sh
 # QNAP TS-119 service wrapper (plan-nas-ts119-usb-link §5.2).
 # Idempotent: re-run after every reboot/plug event. Recreates the usbfs
-# device node libusb needs (nodes live in tmpfs -> gone each boot; R6) and
-# execs the server. Deviation from the spec's literal text: the Dev# is
-# detected from /proc/bus/usb/devices instead of hardcoded 003 (the spec's
-# own comment defines N that way), so a replug that renumbers the device
-# cannot strand the node. Server-mode CLI takes the config path positionally
-# (--config exists only for the usb-transcode-test harness).
+# device node libusb needs and execs the server.
+#
+# Kernel 3.4.6 quirk (R8, confirmed live 2026-12-31): the usbfs char-device
+# MINOR is NOT the Dev# printed by /proc/bus/usb/devices once a device has
+# re-enumerated (boot churn desyncs them: the appliance sat at Dev#6 on
+# minor 5). The authoritative mapping lives in sysfs — /sys/dev/char/189:<minor>
+# symlinks resolve to the device's sysfs path. So: find the appliance by
+# VID/PID under /sys/bus/usb/devices, locate its 189:<minor> entry, and mknod
+# with THAT minor. The node *filename* keeps the Dev#/bus convention (udev-less
+# libusb constructs open paths from sysfs devnum); the minor inside is what
+# the kernel honours. Stale same-bus nodes are pruned so scanners cannot trip.
+#
+# Server-mode CLI takes the config path positionally (--config exists only
+# for the usb-transcode-test harness).
 set -eu
 
 BASE=/share/HDA_DATA/nasjelly
-DEVS=/proc/bus/usb/devices
 
-DEV=$(awk '
-  /^T:/ { if (match($0, /Dev#[= ]*[0-9]+/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); dev = s } }
-  /^P:/ { if (index($0, "Vendor=1d6b") && index($0, "ProdID=0104")) { print dev; exit } }
-' "$DEVS")
+# 1) Appliance sysfs dir (by VID/PID; hub entries carry no idVendor).
+APPSYS=
+for d in /sys/bus/usb/devices/*/; do
+    [ -f "${d}idVendor" ] || continue
+    if [ "$(cat "${d}idVendor")" = "1d6b" ] && [ "$(cat "${d}idProduct")" = "0104" ]; then
+        APPSYS=${d%/}
+        break
+    fi
+done
+if [ -z "$APPSYS" ]; then
+    echo "start.sh: appliance 1d6b:0104 not in /sys/bus/usb/devices" >&2
+    exit 1
+fi
+APPSYS_NAME=$(basename "$APPSYS")
+DEVNUM=$(cat "${APPSYS}/devnum" 2>/dev/null || echo 0)
 
-if [ -z "${DEV:-}" ]; then
-  echo "start.sh: appliance 1d6b:0104 not enumerated in $DEVS" >&2
-  exit 1
+# 2) Its true usbfs minor via /sys/dev/char/189:* readlink match.
+command -v readlink >/dev/null 2>&1 || { echo "start.sh: readlink missing" >&2; exit 1; }
+MINOR=
+for c in /sys/dev/char/189:*; do
+    tgt=$(readlink "$c" 2>/dev/null) || continue
+    case $tgt in
+        *"$APPSYS_NAME") MINOR=${c##*:}; break ;;
+    esac
+done
+if [ -z "$MINOR" ]; then
+    echo "start.sh: no /sys/dev/char/189:* entry resolving to $APPSYS_NAME" >&2
+    exit 1
 fi
 
-NUM=$(printf "%03d" "$DEV")
-mkdir -p /dev/bus/usb/001
-[ -e "/dev/bus/usb/001/$NUM" ] || mknod "/dev/bus/usb/001/$NUM" c 189 "$DEV"
-chmod 666 "/dev/bus/usb/001/$NUM"
+# 3) Recreate the node (tmpfs-backed -> gone each boot; R6) with the true
+#    minor, and prune stale sibling nodes from earlier incarnations.
+DIR=/dev/bus/usb/001
+mkdir -p "$DIR"
+NODE=$DIR/$(printf "%03d" "$DEVNUM")
+rm -f "$NODE"
+mknod "$NODE" c 189 "$MINOR"
+chmod 666 "$NODE"
+for n in "$DIR"/[0-9][0-9][0-9]; do
+    [ -e "$n" ] || continue
+    [ "$n" = "$NODE" ] || rm -f "$n"
+done
 
 exec "$BASE/bin/nasjelly" "$BASE/etc/nasjelly.toml"
