@@ -222,6 +222,12 @@ mod tests {
             bit_rate: None,
             is_default: true,
             is_forced: false,
+            profile: None,
+            level: None,
+            pix_fmt: None,
+            avg_frame_rate: None,
+            sample_rate: None,
+            channel_layout: None,
         }
     }
 
