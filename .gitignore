@@ -21,3 +21,6 @@ Cargo.lock
 
 # End of https://www.toptal.com/developers/gitignore/api/rust
 /build
+
+# Canonical NAS-side deploy copy (test creds only; spec §5.3 prints them anyway).
+!deploy/qnap/nasjelly.toml

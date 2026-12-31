@@ -1,0 +1,28 @@
+# QNAP TS-119 runtime config (plan-nas-ts119-usb-link §5.3).
+# Tool paths reflect the gated R1/R2 escalations that fired on 2026-12-31:
+# the NAS ffmpeg 2.8.5 rejects nasjelly's segment dialect (no automatic
+# h264_mp4toannexb for mpegts copy) and no ffprobe exists on the system —
+# both replaced by the static armv5te-musl builds (b-runz FFmpeg fork
+# 6c6975f92d) deployed to bin/.
+username = "brj"
+password = "testpw"
+port = 18099
+ffmpeg = "/share/HDA_DATA/nasjelly/bin/ffmpeg-static"
+ffprobe = "/share/HDA_DATA/nasjelly/bin/ffprobe-static"
+transcode_dir = "/share/HDA_DATA/nasjelly/tmp"
+
+[usb_device]
+enable = true
+# Gadget-default IDs until D1 pins 1234:0001; vid/pid above the default stay
+# unset so candidates drive discovery during the transition (R7).
+candidates = ["1d6b:0104"]
+require_vendor_class = true
+max_sessions = 1
+fallback_local = true
+
+[client]
+ladder = true
+
+[[folders]]
+name = "BurnAfterReading"
+path = "/share/Multimedia/Burn.After.Reading.720p.BluRay.x264-REFiNED"
