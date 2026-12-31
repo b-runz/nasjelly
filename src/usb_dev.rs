@@ -9,7 +9,7 @@
 //! bridged to the async world with channels:
 //!
 //! ```text
-//! Session::write ──std mpsc (framed batches, ≤URB_BATCH_MAX per bulk write)──▶ writer thread ──▶ bulk OUT
+//! Session::write ──std mpsc (framed batches, ≤write_slice per bulk write — R8 slice discipline)──▶ writer thread ──▶ bulk OUT
 //! bulk IN ──▶ reader thread (proto::FrameDecoder, defensive) ──tokio unbounded──▶ pump task ──▶ session streams / credit ledger
 //! ```
 //!
@@ -89,6 +89,17 @@ pub struct TransferParams {
     /// daemon's ~15 ms STAT tick, so a live daemon can never trip it; ZLP-style
     /// short reads and timeouts below the deadline are keep-polling, not fatal.
     pub stall_deadline: Duration,
+    /// Per-URB DATA_IN slice discipline (campaign R8, dev-pass 2026-12-31):
+    /// the daemon reads bulk-OUT in ≤4 KiB slices because the UDC posts
+    /// endpoint requests in ~4 KiB-class chunks (nasjelly-tcd RXBUF_SZ); the
+    /// host mirrors that on the send side — DATA_IN frames chunk at
+    /// `min(write_slice, MAX_PAYLOAD)` and each flush ships at most
+    /// `write_slice` bytes (capped at URB_BATCH_MAX). 64 KiB frames coalesced
+    /// into 256 KiB URBs amortise better but burst the host xHCI with -121
+    /// (EOVERFLOW) under mixed load (TS-119 campaign 2026-12-31 ~13:15
+    /// window); the 4 KiB default is the proven daemon-side value. Setting
+    /// write_slice ≥ URB_BATCH_MAX restores full §4.2 coalescing.
+    pub write_slice: usize,
 }
 
 impl Default for TransferParams {
@@ -99,6 +110,7 @@ impl Default for TransferParams {
             credit_deadline: Duration::from_secs(10),
             read_poll: Duration::from_millis(100),
             stall_deadline: Duration::from_secs(30),
+            write_slice: 4 * 1024,
         }
     }
 }
@@ -759,11 +771,12 @@ pub struct Session {
 }
 
 impl Session {
-    /// Feed source bytes. Splits into ≤[`MAX_PAYLOAD`] DATA_IN frames, reserving
-    /// credit *before* queueing each frame; waits (bounded by `credit_deadline`)
-    /// while the device ring is full. Errors: [`TransportError::Disconnected`] if
-    /// the link died, [`TransportError::Timeout`] on credit starvation (H4 maps
-    /// this onto the `fallback_local` policy), [`TransportError::Protocol`] after
+    /// Feed source bytes. Splits into ≤`write_slice` DATA_IN frames (R8:
+    /// one slice per URB), reserving credit *before* queueing each frame;
+    /// waits (bounded by `credit_deadline`) while the device ring is full.
+    /// Errors: [`TransportError::Disconnected`] if the link died,
+    /// [`TransportError::Timeout`] on credit starvation (H4 maps this onto
+    /// the `fallback_local` policy), [`TransportError::Protocol`] after
     /// `finish`.
     pub async fn write(&mut self, chunk: &[u8]) -> Result<(), TransportError> {
         if self.finished {
@@ -772,7 +785,13 @@ impl Session {
         if self.shared.lost.load(Ordering::Acquire) {
             return Err(TransportError::Disconnected);
         }
-        for piece in chunk_chunks(chunk, MAX_PAYLOAD) {
+        // R8 slice discipline: frames chunk at min(write_slice, MAX_PAYLOAD)
+        // and a flush ships at most write_slice bytes (URB_BATCH_MAX caps it).
+        // The 4 KiB default = one slice per URB; write_slice ≥ URB_BATCH_MAX
+        // restores full §4.2 coalescing (multiple frames per URB).
+        let frame_max = self.params.write_slice.clamp(1, MAX_PAYLOAD);
+        let batch_limit = self.params.write_slice.clamp(1, URB_BATCH_MAX);
+        for piece in chunk_chunks(chunk, frame_max) {
             self.acquire_credit(piece.len() as u64).await?;
             let frame = {
                 let mut enc = lock(&self.enc);
@@ -780,12 +799,13 @@ impl Session {
                     .map_err(|e| TransportError::Protocol(format!("cannot encode DATA_IN: {e}")))?
             };
             self.pending.extend_from_slice(&frame);
-            if self.pending.len() >= URB_BATCH_MAX {
+            if self.pending.len() >= batch_limit {
                 self.flush_pending()?;
             }
         }
-        // Every write() call ships at least one bulk transfer; bigger calls coalesce
-        // multiple frames per URB up to URB_BATCH_MAX (§4.2).
+        // Every write() call ships at least one bulk transfer; bigger calls
+        // coalesce multiple frames per URB only up to the slice discipline
+        // above (§4.2, campaign R8).
         self.flush_pending()?;
         Ok(())
     }

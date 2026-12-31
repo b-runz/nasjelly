@@ -1555,6 +1555,7 @@ mod tests {
                 credit_deadline: Duration::from_secs(30),
                 read_poll: Duration::from_millis(10),
                 stall_deadline: Duration::from_secs(30),
+                write_slice: 4 * 1024,
             },
         );
         let backend = UsbBackend::new(Arc::new(app), "ffmpeg".into(), dir_root.join("seg"));

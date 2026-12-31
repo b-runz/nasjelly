@@ -24,7 +24,9 @@ ffprobe = "ffprobe"
 # vid = 0x1234          # primary gadget target (§11/D1 default)
 # pid = 0x0001
 # candidates = []       # extra "VID:PID" targets tried in order (hex or decimal);
-#                       # the composite keeps device-default IDs until D1 pins them
+#                       # D1 is pinned on-device (0x1234:0x0001 via gadget script +
+#                       # deviceinfo); list the gadget default 1d6b:0104 too during
+#                       # the transition (campaign R7)
 # require_vendor_class = true # only accept devices exposing a 0xFF (vendor) interface
 # max_sessions = 1      # concurrent appliance sessions (capped by the daemon's caps too)
 # fallback_local = true # fall back to local transcode / direct play when absent or lost

@@ -13,9 +13,11 @@ transcode_dir = "/share/HDA_DATA/nasjelly/tmp"
 
 [usb_device]
 enable = true
-# Gadget-default IDs until D1 pins 1234:0001; vid/pid above the default stay
-# unset so candidates drive discovery during the transition (R7).
-candidates = ["1d6b:0104"]
+# D1 PINNED (dev-pass 2026-12-31 F6): the phone pins 1234:0001 at every boot
+# (nasjelly-gadget.sh step 2b) and deviceinfo carries it for shipped images.
+# The gadget default 1d6b:0104 stays listed until the phone has rebooted onto
+# the pinned identity (campaign R7 transition); candidates are tried in order.
+candidates = ["1234:0001", "1d6b:0104"]
 require_vendor_class = true
 max_sessions = 1
 fallback_local = true

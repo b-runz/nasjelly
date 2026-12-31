@@ -29,6 +29,7 @@ fn fast_params() -> TransferParams {
         // Watchdog far above every other test timing; the watchdog test below
         // installs its own short deadline.
         stall_deadline: Duration::from_secs(30),
+        write_slice: 4 * 1024,
     }
 }
 
@@ -339,7 +340,13 @@ async fn write_chunking_credit_and_echo_roundtrip() {
         .unwrap();
 
     let content = test_content(300_000);
-    // three writes; each splits into ≤64 KiB DATA_IN frames internally
+    // R8: the default 4 KiB slice discipline ships one slice per URB; this
+    // test pins the §4.2 coalescing capability, so raise the slice to the
+    // batch ceiling (frames still chunk at MAX_PAYLOAD; see
+    // write_slice_discipline_ships_one_slice_per_urb for the default).
+    session.params.write_slice = URB_BATCH_MAX;
+    // three writes; each splits into ≤64 KiB DATA_IN frames, coalesced
+    // up to URB_BATCH_MAX per bulk write
     for part in content.chunks(100_000) {
         session.write(part).await.unwrap();
     }
@@ -384,6 +391,31 @@ async fn write_chunking_credit_and_echo_roundtrip() {
 }
 
 #[tokio::test]
+async fn write_slice_discipline_ships_one_slice_per_urb() {
+    let (app, state) = loopback(1024 * 1024);
+    state.echo.store(true, AtomicOrdering::Relaxed);
+    state.exit_on_eod.store(true, AtomicOrdering::Relaxed);
+    let mut session = app
+        .open_source("/share/x.mkv", &CodecProfile::default())
+        .await
+        .unwrap();
+    // R8 (campaign 2026-12-31): the DEFAULT slice discipline mirrors the
+    // daemon's ≤4 KiB bulk-OUT reads — frames chunk at 4 KiB and no bulk
+    // write ever coalesces more than one slice.
+    assert_eq!(session.params.write_slice, 4 * 1024);
+    session.write(&test_content(100_000)).await.unwrap();
+    let sizes = state.sizes.lock().unwrap();
+    assert!(sizes.iter().all(|&s| s > 0 && s <= 4 * 1024));
+    drop(sizes);
+    assert!(
+        state.max_batch() <= HEADER_LEN + 4 * 1024,
+        "R8: bulk writes must stay within one slice, largest was {}",
+        state.max_batch()
+    );
+    session.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn credit_starvation_blocks_then_recovers() {
     let (app, state) = loopback(64 * 1024);
     state.echo.store(true, AtomicOrdering::Relaxed);
@@ -397,8 +429,13 @@ async fn credit_starvation_blocks_then_recovers() {
 
     let err = session.write(&vec![0u8; 100_000]).await.unwrap_err();
     assert_eq!(err, TransportError::Timeout);
-    // nothing may reach the device while credit is unknown (§4.2: never overrun)
-    assert_eq!(state.total_data_in.load(AtomicOrdering::Relaxed), 0);
+    // R8 note: with per-slice flush, whatever the initial STAT credits allow
+    // DOES reach the device before starvation hits — the invariant is "never
+    // overrun": delivered bytes stay ≤ the advertised ring (§4.2), never more.
+    assert!(
+        state.total_data_in.load(AtomicOrdering::Relaxed) <= 64 * 1024,
+        "delivered bytes must never exceed the advertised ring (no overrun)"
+    );
     assert_eq!(app.credit_available(), 0);
 
     // device wakes up: STATs flow, the same write now succeeds
@@ -780,6 +817,7 @@ async fn reader_watchdog_fires_on_total_silence_not_on_timeouts_alone() {
         credit_deadline: Duration::from_secs(4),
         read_poll: Duration::from_millis(10),
         stall_deadline: Duration::from_millis(200),
+        write_slice: 4 * 1024,
     };
     let (app, state) = loopback_with(params);
     let mut session = app
