@@ -388,3 +388,96 @@ via the live server on :18099 + curl):
 This de-risks A6's segment/serving machinery on real hardware independent of
 the USB link; the appliance rows (GN1/GN2, H-a…H-d, tier-2) remain gated on
 the phone-side check above.
+
+### 2026-12-31 (cont.) — phone rebooted; root cause found; appliance GREEN
+
+Owner rebooted the phone onto the NAS port. Re-enumeration exposed the
+campaign's first real kernel quirk, and the rest cascaded from there:
+
+**Root cause of the earlier EIO (R8 materialized).** Kernel 3.4.6 desyncs
+the usbfs char-device **minor** from the Dev# printed in
+/proc/bus/usb/devices once a device re-enumerates (boot churn left the
+appliance at Dev#6 on minor **5**). Opening the Dev#-named node returned
+ENODEV; libusb surfaced it as "USB I/O error" on every exchange. Proved
+with `scripts/usbfs-probe.c` (raw ioctls through the same cross pipeline):
+descriptor/config/claim/clear-halt all fine on minor 5, bulk OUT accepted —
+transport healthy, node wrong. `start.sh` rewritten to resolve the minor
+via `/sys/dev/char/189:*` readlinks matched against the VID/PID sysfs path
+(node keeps the Dev# filename convention; prunes stale siblings).
+Also learned: `open_source` needs an **absolute** source path (relative →
+CTRL timeout), and busybox here has no `timeout`/`nohup`/`sha256sum`.
+
+**GN1 — GREEN.** Post-fix, the server logs:
+`usb appliance connected: 0x1d6b:0x0104 (bus 1 addr 6)` +
+`usb appliance capabilities: mode=transcode daemon=nasjelly-tcd 0.2.0
+proto=v1 limits=1920x1080@30 <= 8000kbps sessions=1 decode=[h264,hevc]
+encode=[h264] audio_dec=[aac,ac3,mp3,opus,flac,vorbis] audio_enc=[aac,ac3]
+seek=false echo=true`. Ping-RTT logging has no caller yet (H4 supervisor
+pending) — noted, not gating.
+
+**Harness rows (real cable, real movie):**
+
+- Fixture control (master-plan recipe, 2 s h264/aac MPEG-TS): **rc=0** —
+  48 KiB in / 420 KiB out / 0.8 s (known-good shape: 94/397/0.8).
+- H-c form (`--audio-only --audio-codec ac3 --audio-channels 6 --window 60`
+  on Burn After Reading): **rc=0** — output ffprobes `ac3/48000/6ch`; the
+  daemon **decodes DTS despite caps not listing it** (see findings).
+- H-a form (`--audio-only --window 60`, harness defaults aac/stereo):
+  **rc=0** — output `aac/48000/2ch`.
+- Accounting caveat (both): harness `PUSH_CAP` = 8 MiB truncates the feed
+  before a 60 s × 1536 kbps window completes (effective in ≈ 1118 kbps vs
+  expected 11250 KiB; harness prints both numbers and passes anyway).
+  Whole-file streaming is explicitly H3 territory → **H-d (full file) is
+  blocked by harness design**, and H-b (--window 300) will measure a
+  capped ~43 s effective sustained window, not 300 s. Structural finding,
+  owner decision needed on raising PUSH_CAP vs re-scoping the rows.
+- Full-path control on **Matroska** input fails (fixture remuxed to .mkv:
+  open ok, push ok, 0 bytes back; same shape as the original movie run)
+  while MPEG-TS input succeeds → the daemon's input pipeline handles TS but
+  not MKV (device-side ffmpeg build gap, or forced TS demux). Tier rows are
+  unaffected (their feeds are `-f mpegts` by construction); recorded as a
+  device-image finding.
+
+**A5 tier-1 + A6 playback E2E — demonstrated through the real API path.**
+First attempt exposed a host-side bug: §12.6 retry re-ran the video-slice
+ffmpeg without `-y`, colliding with its own leftover (`File already
+exists`) and degrading even when the appliance was fine; the exists()-guard
+could also have served a half-written repack. Fixed in `usb_backend.rs`
+(`-y` on slice+repack builders, repack writes `.part` + atomic rename,
+test extended) — artifact rebuilt (SHA256 `f7295bfe…c220af`), redeployed.
+Clean rerun with ladder-routed URLs (`AudioBackend=appliance`):
+
+```
+tier1: c126ea2d…:tier1:1:ac36 window 0 in 3107 KiB out 777 KiB (2.8s since start)
+tier1: c126ea2d…:tier1:1:ac36 window 1 in 4404 KiB out 1152 KiB (8.0s since start)
+seg 0: 200, 7 359 824 B, 3.25 s → h264 + ac3 5.1
+seg 1: 200, 9 546 264 B, 5.06 s → h264 + ac3 5.1
+```
+
+Appliance attribution confirmed by the `tier1:` accounting lines and the
+`nasjelly-tier1/` job dirs (intermediates cleaned; only final `.ts` remain).
+Bytes_in per window matches DTS elementary ≈ bitrate × segment duration;
+per-segment wall time 3–5 s vs ~15–23 s for the local converter measured
+earlier — the offload advantage is visible. A6 metric capture continues
+from here (throughput/realtime-factor rows pending formal H-b run).
+
+**Transient link observations (watch items, not gate failures).** During a
+mixed-load window the kernel logged repeated `usb_submit_urb returned -121`
+(EOVERFLOW) plus one `did not claim interface 2` event, and the server's
+cached connection took an ENODEV read failure ("No such device") —
+mid-campaign link loss is H4 territory by design; dedicated tier-1 runs
+afterwards were clean (no recurrence, no stall/degraded spam). If -121
+reappears under load, the pre-authorized mitigation is R8's: mirror the
+daemon's ≤4 KiB slice discipline host-side (Session::write currently splits
+≤64 KiB; TransferParams has no size knob yet — would be a small change).
+
+**Findings queue for the owner** (device image / campaign scope decisions):
+
+1. Daemon input pipeline rejects Matroska (full-path control only; TS ok).
+2. Caps `audio_dec` omits dts although the engine decodes it (reporting
+   inaccuracy — matrix/ladder gating trusts this list elsewhere).
+3. Harness PUSH_CAP=8 MiB caps every long window; H-d impossible until H3.
+4. Stale pre-campaign nasjelly holds :8096 + UDP 7359 (our discovery stays
+   disabled; matters only if A6 exercises Roku discovery).
+5. R5: phone remains bus-powered off the NAS (2 mA reported) — charge before
+   H-b/soak-length runs.
