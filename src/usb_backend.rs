@@ -665,6 +665,388 @@ impl UsbBackend {
 }
 
 // ---------------------------------------------------------------------------
+// Tier-1 audio offload (§12.5 P2): video stays local, only audio crosses USB
+// ---------------------------------------------------------------------------
+
+/// Local video-copy slice for one segment window (the tier-1 feeder's video
+/// side, §12.5). `-ss` lands on the window's keyframe (the shared plan cuts
+/// there); output timestamps restart at 0, matching the proven tier-2 window
+/// behaviour (per-segment timelines; EXTINF is advisory for HLS players).
+pub fn video_slice_args(
+    src: &Path,
+    video_index: usize,
+    t0: f64,
+    dur: f64,
+    out: &Path,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-nostdin".into(), "-v".into(), "error".into()];
+    if t0 > 0.0 {
+        a.extend(["-ss".into(), format!("{t0:.3}")]);
+    }
+    a.extend([
+        "-t".into(),
+        format!("{dur:.3}"),
+        "-i".into(),
+        src.to_string_lossy().into_owned(),
+        "-map".into(),
+        format!("0:{video_index}"),
+        "-c".into(),
+        "copy".into(),
+        "-an".into(),
+        "-f".into(),
+        "mpegts".into(),
+        out.to_string_lossy().into_owned(),
+    ]);
+    a
+}
+
+/// Audio-only MPEG-TS slice for one window, to stdout (the §12.5 feeder
+/// contract — the same slice command the GL1 harness mode uses). Audio frames
+/// are standalone (no GOP coupling), so `-ss` is exact here.
+pub fn audio_slice_args(src: &Path, audio_index: usize, t0: f64, dur: f64) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-nostdin".into(), "-v".into(), "error".into()];
+    if t0 > 0.0 {
+        a.extend(["-ss".into(), format!("{t0:.3}")]);
+    }
+    a.extend([
+        "-t".into(),
+        format!("{dur:.3}"),
+        "-i".into(),
+        src.to_string_lossy().into_owned(),
+        "-map".into(),
+        format!("0:{audio_index}"),
+        "-c".into(),
+        "copy".into(),
+        "-f".into(),
+        "mpegts".into(),
+        "pipe:1".into(),
+    ]);
+    a
+}
+
+/// §12.5 repack variant: local video slice + appliance audio (fragmented
+/// Matroska) → one MPEG-TS segment file with the client-facing contract the
+/// local path already serves. Design deviation from the plan sketch: per-window
+/// synchronous production (one file per segment, cache = file existence)
+/// instead of a continuous segmenting repack — exact window boundaries, no csv
+/// state machine; the conformance guarantee (shared playlist + `%d.ts` +
+/// `segment(n) -> PathBuf`) holds verbatim.
+pub fn repack_audio_args(video_ts: &Path, audio_mkv: &Path, out_ts: &Path) -> Vec<String> {
+    vec![
+        "-nostdin".into(),
+        "-v".into(),
+        "error".into(),
+        "-i".into(),
+        video_ts.to_string_lossy().into_owned(),
+        "-i".into(),
+        audio_mkv.to_string_lossy().into_owned(),
+        "-c".into(),
+        "copy".into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-f".into(),
+        "mpegts".into(),
+        out_ts.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Everything `AudioOffload::segment` needs for one playable item (built by
+/// the API layer from the playback decision: the tier-1 audio target).
+pub struct OffloadJobSpec<'a> {
+    /// Identifies the output; a different key replaces the job (same
+    /// convention as [`hls::JobSpec`] / [`UsbJob`]).
+    pub key: String,
+    pub path: &'a Path,
+    /// Segment plan — the *same* list the playlist route serves.
+    pub segments: &'a [(f64, f64)],
+    pub video_index: usize,
+    pub audio_index: usize,
+    /// Tier-1 audio encode target (§12.4); the daemon validates it before
+    /// engine spawn (clean error, session stays IDLE).
+    pub audio_codec: String,
+    pub audio_channels: u32,
+}
+
+struct OffloadJob {
+    key: String,
+    dir: PathBuf,
+    last_request: Instant,
+    /// §12.5 per-session metrics (one structured line at retire + rollup).
+    windows: usize,
+    bytes_in: u64,
+    bytes_out: u64,
+    started: Instant,
+}
+
+/// §12.5 tier-1 execution: per segment window, cut the video slice locally
+/// (copy — video bytes never cross USB), transcode ONLY the audio window
+/// through the appliance (`video:"copy"` + target), then repack both into the
+/// segment file the client already consumes. Windows are produced on demand
+/// and cached on disk; a different key replaces the job, and an idle job is
+/// retired (summary logged) like the local transcoder's.
+pub struct AudioOffload {
+    app: Arc<Appliance>,
+    ffmpeg: String,
+    base: PathBuf,
+    /// Serialises window production (the Roku fetches segments ~sequentially;
+    /// one job at a time mirrors both existing backends).
+    job: tokio::sync::Mutex<Option<OffloadJob>>,
+    /// §12.6: after the retry policy exhausts, the job degrades to the local
+    /// converter for its remaining ranges (the caller sets this and serves
+    /// subsequent segments locally).
+    local_only: AtomicBool,
+    local_reason: std::sync::Mutex<Option<String>>,
+}
+
+impl AudioOffload {
+    pub fn new(app: Arc<Appliance>, ffmpeg: String, base: PathBuf) -> AudioOffload {
+        let _ = std::fs::remove_dir_all(&base); // stale segments from a previous run
+        let _ = std::fs::create_dir_all(&base);
+        AudioOffload {
+            app,
+            ffmpeg,
+            base,
+            job: tokio::sync::Mutex::new(None),
+            local_only: AtomicBool::new(false),
+            local_reason: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn appliance(&self) -> Arc<Appliance> {
+        Arc::clone(&self.app)
+    }
+
+    /// §12.6 degraded marking: set once window failures exhaust the retry.
+    pub fn mark_local_only(&self, reason: String) {
+        if !self.local_only.swap(true, Ordering::AcqRel) {
+            println!("tier1: degrading to local audio transcode ({reason})");
+            *self.local_reason.lock().unwrap() = Some(reason);
+        }
+    }
+
+    pub fn degraded(&self) -> bool {
+        self.local_only.load(Ordering::Acquire)
+    }
+
+    pub fn degraded_reason(&self) -> Option<String> {
+        self.local_reason.lock().unwrap().clone()
+    }
+
+    /// Retire a job: §12.5 rollup line + drop the segment cache.
+    fn retire(job: &OffloadJob) {
+        println!(
+            "tier1 metrics: key={} windows={} in={}KiB out={}KiB wall={:.1}s",
+            job.key,
+            job.windows,
+            job.bytes_in / 1024,
+            job.bytes_out / 1024,
+            job.started.elapsed().as_secs_f64()
+        );
+        let _ = std::fs::remove_dir_all(&job.dir);
+    }
+
+    /// Path of finished segment `n`, producing it on demand (cache hit →
+    /// serve). Production is serialised under the job mutex.
+    pub async fn segment(&self, spec: &OffloadJobSpec<'_>, n: usize) -> Result<PathBuf, String> {
+        if self.degraded() {
+            return Err(format!(
+                "tier-1 degraded to local ({})",
+                self.degraded_reason().unwrap_or_default()
+            ));
+        }
+        let (t0, t1) = *spec
+            .segments
+            .get(n)
+            .ok_or_else(|| format!("no segment {n}"))?;
+        let dur = t1 - t0;
+
+        let mut guard = self.job.lock().await;
+        // replace-on-key-change / idle reap (mirrors the local transcoder)
+        let stale = matches!(
+            guard.as_ref(),
+            Some(j) if j.key != spec.key || j.last_request.elapsed() > Duration::from_secs(IDLE_SECS)
+        );
+        if stale {
+            let old = guard.take().unwrap();
+            Self::retire(&old);
+        }
+        let job = guard.get_or_insert_with(|| OffloadJob {
+            key: spec.key.clone(),
+            dir: self.base.join(crate::library::hash_id(&spec.key)),
+            last_request: Instant::now(),
+            windows: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            started: Instant::now(),
+        });
+        job.last_request = Instant::now();
+        std::fs::create_dir_all(&job.dir)
+            .map_err(|e| format!("cannot create {}: {e}", job.dir.display()))?;
+
+        let out = job.dir.join(format!("{n}.ts"));
+        if out.exists() {
+            return Ok(out);
+        }
+
+        // 1. local video slice (copy — never crosses USB)
+        let v = job.dir.join(format!("{n}.v.ts"));
+        Self::run_ffmpeg(
+            &self.ffmpeg,
+            &video_slice_args(spec.path, spec.video_index, t0, dur, &v),
+        )
+        .await?;
+
+        // 2. appliance audio window (the only USB traffic in tier 1)
+        let a = job.dir.join(format!("{n}.a.mkv"));
+        let (bytes_in, bytes_out) = self.audio_window(spec, t0, dur, &a).await?;
+
+        // 3. repack video + appliance audio into the segment file
+        Self::run_ffmpeg(&self.ffmpeg, &repack_audio_args(&v, &a, &out)).await?;
+        let _ = std::fs::remove_file(&v);
+        let _ = std::fs::remove_file(&a);
+
+        job.windows += 1;
+        job.bytes_in += bytes_in;
+        job.bytes_out += bytes_out;
+        println!(
+            "tier1: {} window {n} in {} KiB out {} KiB ({:.1}s since start)",
+            job.key,
+            bytes_in / 1024,
+            bytes_out / 1024,
+            job.started.elapsed().as_secs_f64()
+        );
+        Ok(out)
+    }
+
+    /// One appliance audio window: open (`video:"copy"` + target), feed the
+    /// local audio slice, EOD, drain the Matroska to `out_mkv`, graceful
+    /// close. The feed/drain concurrency and close-before-exit discipline
+    /// mirror the harness (EOD races and session leaks burned us once).
+    async fn audio_window(
+        &self,
+        spec: &OffloadJobSpec<'_>,
+        t0: f64,
+        dur: f64,
+        out_mkv: &Path,
+    ) -> Result<(u64, u64), String> {
+        // caps gate at execution time (§12.4): older daemons refuse cleanly
+        // here and the caller falls back locally (GL4).
+        if let Some(caps) = self.app.caps_snapshot() {
+            if !caps.tier1_audio_ready(&spec.audio_codec) {
+                return Err(format!(
+                    "appliance caps do not advertise tier-1 audio '{}'",
+                    spec.audio_codec
+                ));
+            }
+        }
+        let profile = CodecProfile {
+            video: "copy".into(),
+            width: None,
+            height: None,
+            fps: None,
+            video_bitrate_kbps: None,
+            audio_codec: Some(spec.audio_codec.clone()),
+            audio_channels: Some(spec.audio_channels),
+        };
+        let mut session = self
+            .app
+            .open_source(&spec.path.to_string_lossy(), &profile)
+            .await
+            .map_err(|e| format!("appliance open failed: {e}"))?;
+
+        let mut out = session.output_stream();
+        let drain_path = out_mkv.to_path_buf();
+        let drain = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut file = match tokio::fs::File::create(&drain_path).await {
+                Ok(f) => f,
+                Err(e) => return Err(format!("create {}: {e}", drain_path.display())),
+            };
+            let mut n = 0u64;
+            while let Some(chunk) = out.recv().await {
+                n += chunk.len() as u64;
+                if let Err(e) = file.write_all(&chunk).await {
+                    return Err(format!("write {}: {e}", drain_path.display()));
+                }
+            }
+            Ok(n)
+        });
+
+        let mut child = tokio::process::Command::new(&self.ffmpeg)
+            .args(audio_slice_args(spec.path, spec.audio_index, t0, dur))
+            .stdout(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("cannot spawn audio slice ({}): {e}", self.ffmpeg))?;
+        let mut pipe = child.stdout.take().expect("stdout was piped");
+
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut sent = 0u64;
+        let mut feed_err = None;
+        loop {
+            match pipe.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(k) => {
+                    if let Err(e) = session.write(&buf[..k]).await {
+                        feed_err = Some(format!("write: {e}"));
+                        break;
+                    }
+                    sent += k as u64;
+                }
+                Err(e) => {
+                    feed_err = Some(format!("slice read: {e}"));
+                    break;
+                }
+            }
+        }
+
+        let result = if let Some(e) = feed_err {
+            Err(e)
+        } else {
+            if let Err(e) = session.finish().await {
+                eprintln!("tier1: finish failed: {e}");
+            }
+            match tokio::time::timeout(Duration::from_secs(30), drain).await {
+                Ok(Ok(Ok(n))) => Ok(n),
+                Ok(Ok(Err(e))) => Err(e),
+                _ => Err("audio drain timed out".into()),
+            }
+        };
+
+        // graceful close BEFORE returning (session-leak discipline; tolerates
+        // failure — the daemon reaps on link loss anyway)
+        if let Err(e) = session.close().await {
+            eprintln!("tier1: close failed (device session may leak): {e}");
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        result.map(|received| (sent, received))
+    }
+
+    async fn run_ffmpeg(bin: &str, args: &[String]) -> Result<(), String> {
+        let out = tokio::process::Command::new(bin)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .map_err(|e| format!("cannot run {bin}: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{bin} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Manager: lazy connection, negotiation entry point, status surface
 // ---------------------------------------------------------------------------
 
@@ -682,6 +1064,9 @@ pub struct UsbManager {
 
 struct State {
     backend: Option<Arc<UsbBackend>>,
+    /// Tier-1 audio-offload backend (§12.5 P2), built lazily from the same
+    /// appliance connection.
+    offload: Option<Arc<AudioOffload>>,
     /// Degraded marking mirrored for surfaces that exist before/without a
     /// connection (H4's reconnect policy writes this).
     degraded: Option<String>,
@@ -695,6 +1080,7 @@ impl UsbManager {
             base: transcode_base,
             state: tokio::sync::Mutex::new(State {
                 backend: None,
+                offload: None,
                 degraded: None,
             }),
         }
@@ -764,6 +1150,34 @@ impl UsbManager {
     /// The connected appliance, if any (test harnesses, H4 supervisor).
     pub async fn appliance(&self) -> Option<Arc<Appliance>> {
         self.backend().await.map(|b| b.appliance())
+    }
+
+    /// Tier-1 audio-offload backend (§12.5 P2), built lazily from the same
+    /// appliance connection. `None` when disabled/absent — callers then serve
+    /// tier 1 through the local converter (the GL4 path).
+    pub async fn offload(&self) -> Option<Arc<AudioOffload>> {
+        if !self.cfg.enable {
+            return None;
+        }
+        {
+            let state = self.state.lock().await;
+            if let Some(o) = &state.offload {
+                return Some(Arc::clone(o));
+            }
+        }
+        let backend = self.backend().await?;
+        let mut state = self.state.lock().await;
+        if let Some(o) = &state.offload {
+            // another caller won the race
+            return Some(Arc::clone(o));
+        }
+        let o = Arc::new(AudioOffload::new(
+            backend.appliance(),
+            self.ffmpeg.clone(),
+            self.base.join("nasjelly-tier1"),
+        ));
+        state.offload = Some(Arc::clone(&o));
+        Some(o)
     }
 
     /// Negotiate an item against the appliance caps (retrying the caps fetch
@@ -896,6 +1310,40 @@ mod tests {
         assert!(s.contains("-segment_list /t/dir/list.csv"), "{s}");
         // the csv format is the one hls::finished_segments parses
         assert!(hls::finished_segments("3.ts,0.0,6.0\n").is_empty() == false);
+    }
+
+    #[test]
+    fn tier1_slice_and_repack_args() {
+        // video slice: copy + no audio, window-bounded, seek only when t0 > 0
+        let a = video_slice_args(Path::new("/s.mkv"), 0, 0.0, 6.0, Path::new("/d/0.v.ts"));
+        let s = a.join(" ");
+        assert!(s.contains("-c copy"), "{s}");
+        assert!(s.contains("-an"), "{s}");
+        assert!(!s.contains("-ss"), "{s}"); // t0 = 0: no seek
+        assert!(s.contains("-t 6.000"), "{s}");
+        assert!(s.ends_with("/d/0.v.ts"), "{s}");
+        let a2 = video_slice_args(Path::new("/s.mkv"), 0, 60.0, 6.0, Path::new("/d/10.v.ts"));
+        assert!(a2.join(" ").contains("-ss 60.000"));
+
+        // audio slice: to the pipe, maps the audio stream, no -an
+        let b = audio_slice_args(Path::new("/s.mkv"), 1, 60.0, 6.0);
+        let bs = b.join(" ");
+        assert!(bs.contains("pipe:1"), "{bs}");
+        assert!(bs.contains("-map 0:1"), "{bs}");
+        assert!(!bs.contains("-an"), "{bs}");
+        assert!(bs.contains("-ss 60.000 -t 6.000"), "{bs}");
+
+        // repack: two inputs, video from 0, audio from 1, no subs/data
+        let r = repack_audio_args(
+            Path::new("/d/v.ts"),
+            Path::new("/d/a.mkv"),
+            Path::new("/d/o.ts"),
+        );
+        let rs = r.join(" ");
+        assert!(rs.contains("-i /d/v.ts -i /d/a.mkv"), "{rs}");
+        assert!(rs.contains("-map 0:v:0 -map 1:a:0"), "{rs}");
+        assert!(rs.contains("-sn -dn"), "{rs}");
+        assert!(rs.ends_with("-f mpegts /d/o.ts"), "{rs}");
     }
 
     #[test]

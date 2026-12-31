@@ -23,7 +23,7 @@ use crate::matrix::ClientMatrix;
 use crate::playback::{self, AudioOut, Decision, DeviceProfile, VideoBackend};
 use crate::probe::{MediaInfo, Prober, Stream, StreamKind};
 use crate::stream;
-use crate::usb_backend::{UsbJob, UsbManager};
+use crate::usb_backend::{self, UsbJob, UsbManager};
 
 pub const SERVER_VERSION: &str = "10.10.7";
 const TICKS_PER_SEC: f64 = 10_000_000.0;
@@ -777,11 +777,12 @@ async fn playback_info(
         Decision::DirectPlay => {}
         Decision::Remux {
             audio: audio_out,
-            audio_backend: _audio_backend,
+            audio_backend,
             reasons,
         } => {
-            // §12.4/P2: appliance tier-1 execution lands with the r7 daemon
-            // cycle; today every remux conversion runs through the local path.
+            // §12.4/P2: tier-1 conversion backend — the appliance when caps@0.2
+            // advertises it (AudioBackend=appliance reaches the segment route);
+            // otherwise (or for old daemons) the local path runs it, unchanged.
             o.insert("SupportsDirectPlay".into(), json!(false));
             o.insert("SupportsDirectStream".into(), json!(false));
             let (mode, channels) = match audio_out {
@@ -797,6 +798,9 @@ async fn playback_info(
                 url.push_str(&format!("&AudioStreamIndex={exposed}"));
             }
             url.push_str(&format!("&TranscodeReasons={}", reasons.join(",")));
+            if matches!(audio_backend, Some(playback::AudioBackend::Appliance)) {
+                url.push_str("&AudioBackend=appliance");
+            }
             o.insert("TranscodingUrl".into(), json!(url));
             o.insert("TranscodingSubProtocol".into(), json!("hls"));
             o.insert("TranscodingContainer".into(), json!("ts"));
@@ -923,6 +927,62 @@ async fn hls_playlist(
         .into_response()
 }
 
+/// Tier-1 segment production (§12.5/§12.6): appliance audio window + local
+/// video slice + repack. Retry policy: one retry, then the job degrades to
+/// the local converter (§12.6) and the caller serves the remaining ranges
+/// locally; the degraded marking persists for the job's life.
+async fn tier1_segment(
+    st: &AppState,
+    id: &str,
+    path: &Path,
+    info: &MediaInfo,
+    segs: &[(f64, f64)],
+    n: usize,
+    audio: Option<(usize, &AudioOut)>,
+) -> Result<PathBuf, String> {
+    let Some((audio_index, audio_out)) = audio else {
+        return Err("no audio track to offload".into());
+    };
+    let (codec, channels) = match audio_out {
+        AudioOut::Ac3 { channels } => ("ac3", *channels),
+        AudioOut::Aac { channels } => ("aac", *channels),
+        AudioOut::Copy => return Err("audio copy needs no offload".into()),
+    };
+    let Some(off) = st.usb.offload().await else {
+        return Err("appliance not connected".into());
+    };
+    if off.degraded() {
+        return Err(format!(
+            "tier-1 degraded ({})",
+            off.degraded_reason().unwrap_or_default()
+        ));
+    }
+    let video_index = info.video().map(|v| v.index).unwrap_or(0);
+    let spec = usb_backend::OffloadJobSpec {
+        // keyed like the other backends: a different audio choice replaces the job
+        key: format!("{id}:tier1:{audio_index}:{codec}{channels}"),
+        path,
+        segments: segs,
+        video_index,
+        audio_index,
+        audio_codec: codec.to_string(),
+        audio_channels: channels,
+    };
+    match off.segment(&spec, n).await {
+        Ok(f) => Ok(f),
+        Err(e1) => {
+            println!("tier-1 appliance window {n}: {e1} — retrying once (§12.6)");
+            match off.segment(&spec, n).await {
+                Ok(f) => Ok(f),
+                Err(e2) => {
+                    off.mark_local_only(format!("window {n}: {e1} / retry: {e2}"));
+                    Err(format!("tier-1 degraded to local ({e2})"))
+                }
+            }
+        }
+    }
+}
+
 async fn hls_segment(
     State(st): St,
     UrlPath((id, segment)): UrlPath<(String, String)>,
@@ -960,6 +1020,13 @@ async fn hls_segment(
         .get("videobackend")
         .map(|v| v.eq_ignore_ascii_case("appliance"))
         .unwrap_or(false);
+    // Tier-1 audio-offload jobs (decision backend Appliance, §12.5) carry
+    // `AudioBackend=appliance`; without it (or when the appliance is absent /
+    // an old daemon) the local converter runs, unchanged (GL4).
+    let want_offload = q
+        .get("audiobackend")
+        .map(|v| v.eq_ignore_ascii_case("appliance"))
+        .unwrap_or(false);
     let spec = hls::JobSpec {
         key: format!("{id}:{:?}:{:?}", audio.map(|(i, _)| i), audio_out),
         path: &path,
@@ -974,6 +1041,22 @@ async fn hls_segment(
             Err(e) => {
                 println!("usb appliance segment {n}: {e}");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+    } else if want_offload {
+        // §12.5/§12.6 tier-1 execution: appliance audio window + local video
+        // slice + repack; failures fall back to the local audio transcode.
+        match tier1_segment(&st, &id, &path, &info, &segs, n, audio).await {
+            Ok(f) => f,
+            Err(e) => {
+                println!("tier-1: {e} — serving via local audio transcode");
+                match st.transcoder.segment(&spec, n).await {
+                    Ok(f) => f,
+                    Err(e2) => {
+                        println!("transcode: {e2}");
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                }
             }
         }
     } else {
