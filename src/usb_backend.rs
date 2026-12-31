@@ -679,7 +679,10 @@ pub fn video_slice_args(
     dur: f64,
     out: &Path,
 ) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-nostdin".into(), "-v".into(), "error".into()];
+    // -y: §12.6 retries (and re-runs after a half-finished job dir) must not
+    // collide with leftovers from the previous attempt — ffmpeg otherwise
+    // exits "File already exists" and the retry can never succeed.
+    let mut a: Vec<String> = vec!["-nostdin".into(), "-v".into(), "error".into(), "-y".into()];
     if t0 > 0.0 {
         a.extend(["-ss".into(), format!("{t0:.3}")]);
     }
@@ -736,6 +739,7 @@ pub fn repack_audio_args(video_ts: &Path, audio_mkv: &Path, out_ts: &Path) -> Ve
         "-nostdin".into(),
         "-v".into(),
         "error".into(),
+        "-y".into(),
         "-i".into(),
         video_ts.to_string_lossy().into_owned(),
         "-i".into(),
@@ -904,8 +908,13 @@ impl AudioOffload {
         let a = job.dir.join(format!("{n}.a.mkv"));
         let (bytes_in, bytes_out) = self.audio_window(spec, t0, dur, &a).await?;
 
-        // 3. repack video + appliance audio into the segment file
-        Self::run_ffmpeg(&self.ffmpeg, &repack_audio_args(&v, &a, &out)).await?;
+        // 3. repack video + appliance audio into the segment file — through a
+        //    .part name + atomic rename so the exists() cache guard above can
+        //    never serve a half-written segment (killed-mid-repack safety).
+        let part = job.dir.join(format!("{n}.ts.part"));
+        Self::run_ffmpeg(&self.ffmpeg, &repack_audio_args(&v, &a, &part)).await?;
+        std::fs::rename(&part, &out)
+            .map_err(|e| format!("rename segment {}: {e}", out.display()))?;
         let _ = std::fs::remove_file(&v);
         let _ = std::fs::remove_file(&a);
 
@@ -1319,6 +1328,7 @@ mod tests {
         let s = a.join(" ");
         assert!(s.contains("-c copy"), "{s}");
         assert!(s.contains("-an"), "{s}");
+        assert!(s.contains(" -y "), "retry-safe overwrite missing: {s}");
         assert!(!s.contains("-ss"), "{s}"); // t0 = 0: no seek
         assert!(s.contains("-t 6.000"), "{s}");
         assert!(s.ends_with("/d/0.v.ts"), "{s}");
@@ -1341,6 +1351,7 @@ mod tests {
         );
         let rs = r.join(" ");
         assert!(rs.contains("-i /d/v.ts -i /d/a.mkv"), "{rs}");
+        assert!(rs.contains(" -y "), "retry-safe overwrite missing: {rs}");
         assert!(rs.contains("-map 0:v:0 -map 1:a:0"), "{rs}");
         assert!(rs.contains("-sn -dn"), "{rs}");
         assert!(rs.ends_with("-f mpegts /d/o.ts"), "{rs}");
