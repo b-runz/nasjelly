@@ -109,7 +109,7 @@ impl Default for UsbDevice {
 }
 
 /// `[client]`: client-capability matrix and playback-ladder knobs (§12).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Client {
     /// §12.9 P0 flag: enable the playback ladder (matrix-refined tier 0/1/2
     /// routing with `Unplayable`→tier-2). `false` (default) keeps the legacy
@@ -123,16 +123,6 @@ pub struct Client {
     /// Optional JSON override for the built-in client matrix (§12.2).
     #[serde(default)]
     pub profile_file: Option<PathBuf>,
-}
-
-impl Default for Client {
-    fn default() -> Self {
-        Client {
-            ladder: false,
-            pgs_policy: None,
-            profile_file: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -317,27 +317,27 @@ impl ClientMatrix {
 fn refines_ok(r: &VideoRule, v: &Stream) -> bool {
     // Profile: an unknown stream profile passes (cannot refine); a known one
     // must be listed. Whitespace/case-insensitive ("Main 10" ≡ "main10").
-    if !r.profiles.is_empty() {
-        if let Some(p) = v.profile.as_deref() {
-            let norm = |s: &str| s.to_ascii_lowercase().replace(' ', "");
-            if !r.profiles.iter().any(|x| norm(x) == norm(p)) {
-                return false;
-            }
+    if !r.profiles.is_empty()
+        && let Some(p) = v.profile.as_deref()
+    {
+        let norm = |s: &str| s.to_ascii_lowercase().replace(' ', "");
+        if !r.profiles.iter().any(|x| norm(x) == norm(p)) {
+            return false;
         }
     }
     if v.bit_depth() > r.max_bit_depth {
         return false;
     }
-    if let (Some(w), Some(h)) = (v.width, v.height) {
-        if w > r.max_width || h > r.max_height {
-            return false;
-        }
+    if let (Some(w), Some(h)) = (v.width, v.height)
+        && (w > r.max_width || h > r.max_height)
+    {
+        return false;
     }
-    if let Some(f) = v.fps() {
+    if let Some(f) = v.fps()
+        && f > r.max_fps as f64 + 0.5
+    {
         // half-frame tolerance so 59.94/29.97 pass a 60/30 cap
-        if f > r.max_fps as f64 + 0.5 {
-            return false;
-        }
+        return false;
     }
     true
 }

@@ -159,6 +159,15 @@ pub struct Profiles {
     pub encode: Vec<ProfileEntry>,
     pub audio_decode: Vec<String>,
     pub audio_encode: Vec<String>,
+    /// caps@0.2 (§12.4): the appliance can remux video (`-c:v copy`) — required
+    /// for tier-1 audio-offload jobs. Older daemons (r5/r6) omit it → false →
+    /// the host converts audio locally instead (never a protocol error, §12.7 GL4).
+    #[serde(default)]
+    pub video_copy: bool,
+    /// caps@0.2 (§12.4): audio encoders for tier-1 conversion, e.g. ["aac","ac3"].
+    /// Falls back to `audio_encode` when absent (older daemons).
+    #[serde(default)]
+    pub audio_encoders: Vec<String>,
     /// Operational note shown to operators (e.g. the DTS→AAC rule of §11.7).
     pub audio_note: String,
 }
@@ -259,6 +268,33 @@ impl CapsReport {
             .audio_decode
             .iter()
             .any(|c| c.eq_ignore_ascii_case(codec))
+    }
+
+    /// Does the appliance advertise a video encoder for this codec (tier-2 gate,
+    /// §12.3: the full-transcode rung needs decodes_video(src) && encodes_video(h264))?
+    pub fn encodes_video(&self, codec: &str) -> bool {
+        self.profiles
+            .encode
+            .iter()
+            .any(|e| e.codec.eq_ignore_ascii_case(codec))
+    }
+
+    /// caps@0.2 tier-1 gate (§12.4/§12.7 GL4): may the appliance take an
+    /// audio-only job converting to `codec`? Requires the video-copy marker plus
+    /// the target in the advertised encoder list. Older daemons (no `video_copy`)
+    /// ⇒ false ⇒ callers convert locally instead — never a protocol error.
+    pub fn tier1_audio_ready(&self, codec: &str) -> bool {
+        self.profiles.video_copy
+            && (self
+                .profiles
+                .audio_encoders
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(codec))
+                || self
+                    .profiles
+                    .audio_encode
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(codec)))
     }
 
     /// Apply the limits to an outgoing profile in place. Returns notes describing

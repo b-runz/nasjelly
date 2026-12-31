@@ -19,9 +19,11 @@ use tokio_util::io::ReaderStream;
 use crate::config::Config;
 use crate::hls::{self, Keyframes, Transcoder};
 use crate::library::{self, Library, display_name, external_subs, hash_id};
-use crate::playback::{self, AudioOut, Decision, DeviceProfile};
+use crate::matrix::ClientMatrix;
+use crate::playback::{self, AudioOut, Decision, DeviceProfile, VideoBackend};
 use crate::probe::{MediaInfo, Prober, Stream, StreamKind};
 use crate::stream;
+use crate::usb_backend::{UsbJob, UsbManager};
 
 pub const SERVER_VERSION: &str = "10.10.7";
 const TICKS_PER_SEC: f64 = 10_000_000.0;
@@ -32,6 +34,11 @@ pub struct AppState {
     pub prober: Prober,
     pub keyframes: Keyframes,
     pub transcoder: Transcoder,
+    /// §12 playback ladder: the client matrix (built-in or override file).
+    pub matrix: ClientMatrix,
+    /// USB appliance manager (lazy connect; a no-op while `[usb_device]` is
+    /// disabled, so the local paths stay unchanged).
+    pub usb: UsbManager,
     pub server_id: String,
     pub user_id: String,
     pub token: String,
@@ -43,16 +50,21 @@ impl AppState {
         let user_id = hash_id(&format!("nasjelly-user:{}", cfg.username));
         // stable across restarts so the Roku stays logged in
         let token = hash_id(&format!("nasjelly-token:{}:{}", cfg.username, cfg.password));
+        let (matrix, warnings) = ClientMatrix::load_or_default(cfg.client.profile_file.as_deref());
+        for w in &warnings {
+            eprintln!("warning: {w}");
+        }
+        let transcode_base = cfg.transcode_dir.clone().unwrap_or_else(std::env::temp_dir);
         AppState {
             lib: Library::new(&cfg.folders),
             prober: Prober::new(cfg.ffprobe.clone()),
             keyframes: Keyframes::new(cfg.ffprobe.clone()),
-            transcoder: Transcoder::new(
+            transcoder: Transcoder::new(cfg.ffmpeg.clone(), transcode_base.join("nasjelly-hls")),
+            matrix,
+            usb: UsbManager::new(
+                cfg.usb_device.clone(),
                 cfg.ffmpeg.clone(),
-                cfg.transcode_dir
-                    .clone()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("nasjelly-hls"),
+                transcode_base.clone(),
             ),
             server_id,
             user_id,
@@ -725,8 +737,31 @@ async fn playback_info(
     let requested_audio = q.get("audiostreamindex").and_then(|v| v.parse().ok());
 
     let streams = stream_list(&id, &path, &info);
-    let audio = pick_audio(&info, &streams, requested_audio);
-    let decision = playback::decide(&path, &info, audio.map(|(_, s)| s), &profile);
+    // §12.9 P0: with the ladder on, track selection prefers a directly-playable
+    // audio track (§12.3) and the decision routes through the matrix ladder;
+    // with it off (default) the legacy path is byte-identical to before.
+    let ladder = st.cfg.client.ladder;
+    let audio = if ladder {
+        playback::select_audio(&info, &streams.audio, requested_audio, &st.matrix)
+    } else {
+        pick_audio(&info, &streams, requested_audio)
+    };
+    let decision = if ladder {
+        // Connected appliance caps, if any (lazy connect; None when absent,
+        // disabled, or too old for caps@0.2 tier-1 gating — §12.4 degrades to
+        // local, never a protocol error).
+        let caps = st.usb.appliance().await.and_then(|a| a.caps_snapshot());
+        let ctx = playback::LadderCtx {
+            profile: &profile,
+            matrix: &st.matrix,
+            pgs_policy: st.cfg.client.pgs_policy.unwrap_or(st.matrix.pgs_policy),
+            appliance: caps.as_deref(),
+            fallback_local: st.cfg.usb_device.fallback_local,
+        };
+        playback::decide_ladder(&path, &info, audio.map(|(_, s)| s), &ctx)
+    } else {
+        playback::decide(&path, &info, audio.map(|(_, s)| s), &profile)
+    };
     let play_session = hash_id(&format!(
         "{id}:{}:{:?}",
         unix_now(),
@@ -742,8 +777,11 @@ async fn playback_info(
         Decision::DirectPlay => {}
         Decision::Remux {
             audio: audio_out,
+            audio_backend: _audio_backend,
             reasons,
         } => {
+            // §12.4/P2: appliance tier-1 execution lands with the r7 daemon
+            // cycle; today every remux conversion runs through the local path.
             o.insert("SupportsDirectPlay".into(), json!(false));
             o.insert("SupportsDirectStream".into(), json!(false));
             let (mode, channels) = match audio_out {
@@ -759,6 +797,38 @@ async fn playback_info(
                 url.push_str(&format!("&AudioStreamIndex={exposed}"));
             }
             url.push_str(&format!("&TranscodeReasons={}", reasons.join(",")));
+            o.insert("TranscodingUrl".into(), json!(url));
+            o.insert("TranscodingSubProtocol".into(), json!("hls"));
+            o.insert("TranscodingContainer".into(), json!("ts"));
+        }
+        Decision::Transcode {
+            audio: audio_out,
+            video_backend,
+            reasons,
+        } => {
+            // Tier 2 (§12.3): video re-encode. The appliance backend is signalled
+            // to the segment route via `VideoBackend=appliance`; the local
+            // backend reuses the remux URL (best-effort until P2's local
+            // transcode lands).
+            o.insert("SupportsDirectPlay".into(), json!(false));
+            o.insert("SupportsDirectStream".into(), json!(false));
+            o.insert("SupportsTranscoding".into(), json!(true));
+            let (mode, channels) = match audio_out {
+                Some(AudioOut::Copy) | None => ("copy", 0),
+                Some(AudioOut::Ac3 { channels }) => ("ac3", *channels),
+                Some(AudioOut::Aac { channels }) => ("aac", *channels),
+            };
+            let mut url = format!(
+                "/videos/{id}/master.m3u8?MediaSourceId={id}&PlaySessionId={play_session}&ApiKey={}&AudioOut={mode}&AudioChannels={channels}",
+                st.token
+            );
+            if let Some((exposed, _)) = audio {
+                url.push_str(&format!("&AudioStreamIndex={exposed}"));
+            }
+            url.push_str(&format!("&TranscodeReasons={}", reasons.join(",")));
+            if *video_backend == VideoBackend::Appliance {
+                url.push_str("&VideoBackend=appliance");
+            }
             o.insert("TranscodingUrl".into(), json!(url));
             o.insert("TranscodingSubProtocol".into(), json!("hls"));
             o.insert("TranscodingContainer".into(), json!("ts"));
@@ -791,6 +861,48 @@ async fn segments_for(st: &AppState, path: &Path, info: &MediaInfo) -> Vec<(f64,
         Some(k) => hls::plan_segments(k, info.duration_secs, hls::TARGET_SEGMENT_SECS),
         None => hls::fixed_segments(info.duration_secs, hls::TARGET_SEGMENT_SECS),
     }
+}
+
+/// Tier-2 segment production through the appliance (§12.3; the proven G4
+/// route). Negotiation failures (codec/limits/absent device) surface to the
+/// caller, which answers 503 — mid-stream link loss and the `fallback_local`
+/// retry policy are H4 territory.
+async fn appliance_segment(
+    st: &AppState,
+    id: &str,
+    path: &Path,
+    info: &MediaInfo,
+    segs: &[(f64, f64)],
+    n: usize,
+    audio_index: Option<usize>,
+) -> Result<PathBuf, String> {
+    let audio_stream = audio_index.and_then(|i| {
+        info.streams
+            .iter()
+            .find(|s| s.index == i && s.kind == StreamKind::Audio)
+    });
+    let negotiated = st
+        .usb
+        .negotiate(info, audio_stream)
+        .await
+        .map_err(|reasons| reasons.join(", "))?;
+    for note in &negotiated.notes {
+        println!("usb appliance: {note}");
+    }
+    let spec = UsbJob {
+        // keyed like hls::JobSpec: a different audio choice replaces the job
+        key: format!(
+            "{id}:usb:{:?}:{}",
+            audio_index,
+            negotiated.profile.audio_codec.as_deref().unwrap_or("copy")
+        ),
+        path,
+        size: info.size,
+        duration_secs: info.duration_secs,
+        segments: segs,
+        profile: negotiated.profile,
+    };
+    st.usb.segment(&spec, n).await
 }
 
 async fn hls_playlist(
@@ -842,6 +954,12 @@ async fn hls_segment(
         _ => AudioOut::Copy,
     };
     let audio = pick_audio(&info, &streams, requested).map(|(_, s)| (s.index, &audio_out));
+    // Tier-2 jobs signalled by the playback ladder carry `VideoBackend=appliance`
+    // (§12.3); everything else keeps the unchanged local remux path.
+    let want_appliance = q
+        .get("videobackend")
+        .map(|v| v.eq_ignore_ascii_case("appliance"))
+        .unwrap_or(false);
     let spec = hls::JobSpec {
         key: format!("{id}:{:?}:{:?}", audio.map(|(i, _)| i), audio_out),
         path: &path,
@@ -850,11 +968,21 @@ async fn hls_segment(
         video_index: video.index,
         audio,
     };
-    let file = match st.transcoder.segment(&spec, n).await {
-        Ok(f) => f,
-        Err(e) => {
-            println!("transcode: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let file = if want_appliance {
+        match appliance_segment(&st, &id, &path, &info, &segs, n, audio.map(|(i, _)| i)).await {
+            Ok(f) => f,
+            Err(e) => {
+                println!("usb appliance segment {n}: {e}");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+    } else {
+        match st.transcoder.segment(&spec, n).await {
+            Ok(f) => f,
+            Err(e) => {
+                println!("transcode: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
         }
     };
     match tokio::fs::File::open(&file).await {
