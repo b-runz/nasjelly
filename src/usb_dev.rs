@@ -118,13 +118,35 @@ impl Target {
 }
 
 /// Parse one `"VID:PID"` candidate: hex with optional `0x` prefix, or decimal.
+/// Bare hex as printed by `lsusb` (`1d6b:0104`) is honoured too: when either
+/// component carries hex-only letters (a-f/A-F) the whole spec parses as hex;
+/// all-digit specs stay decimal (`4660:1`), per the established convention.
 /// Returns `None` (caller logs and skips) on anything malformed.
 pub fn parse_target(spec: &str) -> Option<Target> {
+    fn bare(s: &str) -> &str {
+        let t = s.trim();
+        match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            Some(h) => h,
+            None => t,
+        }
+    }
+    fn prefixed(s: &str) -> bool {
+        let t = s.trim();
+        t.starts_with("0x") || t.starts_with("0X")
+    }
+    fn hex_letters(s: &str) -> bool {
+        bare(s)
+            .chars()
+            .any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit())
+    }
     let (v, p) = spec.split_once(':')?;
+    // 0x prefix ⇒ hex; otherwise lsusb-style bare hex (any a-f letter in
+    // either component ⇒ hex); all-digit unprefixed stays decimal.
+    let hex = prefixed(v) || prefixed(p) || hex_letters(v) || hex_letters(p);
     let parse = |s: &str| {
-        let s = s.trim();
-        if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            u16::from_str_radix(h, 16).ok()
+        let s = bare(s);
+        if hex {
+            u16::from_str_radix(s, 16).ok()
         } else {
             s.parse::<u16>().ok()
         }

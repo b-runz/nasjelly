@@ -926,6 +926,21 @@ fn target_parsing_and_list_building() {
         })
     );
     assert_eq!(parse_target("4660:1"), Some(Target { vid: 4660, pid: 1 }));
+    // lsusb-style bare hex (the gadget keeps device-default IDs until D1)
+    assert_eq!(
+        parse_target("1d6b:0104"),
+        Some(Target {
+            vid: 0x1d6b,
+            pid: 0x0104
+        })
+    );
+    assert_eq!(
+        parse_target("1D6B:0104"),
+        Some(Target {
+            vid: 0x1d6b,
+            pid: 0x0104
+        })
+    );
     assert_eq!(
         parse_target("0xABCD:0xef"),
         Some(Target {
