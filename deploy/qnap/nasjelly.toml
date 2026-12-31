@@ -1,4 +1,8 @@
 # QNAP TS-119 runtime config (plan-nas-ts119-usb-link §5.3).
+# Deployed under the persistent Download share: /share/HDA_DATA/Download
+# (.nasjelly subdirectory — dot entries are hidden from the library listing).
+# Everything outside /share/Download is wiped on reboot, so binaries, config,
+# logs and transcode tmp all live there.
 # Tool paths reflect the gated R1/R2 escalations that fired on 2026-12-31:
 # the NAS ffmpeg 2.8.5 rejects nasjelly's segment dialect (no automatic
 # h264_mp4toannexb for mpegts copy) and no ffprobe exists on the system —
@@ -7,9 +11,9 @@
 username = "brj"
 password = "testpw"
 port = 18099
-ffmpeg = "/share/HDA_DATA/nasjelly/bin/ffmpeg-static"
-ffprobe = "/share/HDA_DATA/nasjelly/bin/ffprobe-static"
-transcode_dir = "/share/HDA_DATA/nasjelly/tmp"
+ffmpeg = "/share/HDA_DATA/Download/.nasjelly/bin/ffmpeg-static"
+ffprobe = "/share/HDA_DATA/Download/.nasjelly/bin/ffprobe-static"
+transcode_dir = "/share/HDA_DATA/Download/.nasjelly/tmp"
 
 [usb_device]
 enable = true
@@ -25,6 +29,9 @@ fallback_local = true
 [client]
 ladder = true
 
+# Movie library = Transmission's download dir (the service matches
+# transmission: download-dir is /share/HDA_DATA/Download/). Dot-directories
+# are skipped by the listing, so .nasjelly itself stays invisible.
 [[folders]]
-name = "BurnAfterReading"
-path = "/share/Multimedia/Burn.After.Reading.720p.BluRay.x264-REFiNED"
+name = "Movies"
+path = "/share/HDA_DATA/Download"
